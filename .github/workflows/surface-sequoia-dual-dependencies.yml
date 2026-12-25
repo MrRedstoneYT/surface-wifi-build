@@ -1,0 +1,33 @@
+name: Fetch Sequoia dual-boot driver dependencies
+on:
+  push:
+    paths:
+      - '.github/workflows/surface-sequoia-dual-dependencies.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch upstream pinned releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p downloads
+          gh api repos/Xiufeng-dev/AirportMarvell/releases --paginate --jq '.[] | .tag_name as $tag | .assets[] | select(.name | test("Sequoia.*V1\\.1\\.0.*Release\\.zip$"; "i")) | [$tag,.name] | @tsv' > matches.tsv
+          cat matches.tsv
+          test "$(wc -l < matches.tsv)" -eq 1
+          IFS=$'\t' read -r tag name < matches.tsv
+          gh release download "$tag" --repo Xiufeng-dev/AirportMarvell --pattern "$name" --dir downloads
+          gh release download 1.1.5 --repo acidanthera/VoodooInput --pattern '*RELEASE.zip' --dir downloads
+          ls -l downloads
+          (cd downloads && sha256sum *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: surface-sequoia-dual-dependencies
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 2
