@@ -1,0 +1,141 @@
+name: Build Surface Marvell Wi-Fi
+on:
+  push:
+    paths:
+      - '.github/workflows/surface-wifi-build.yml'
+  workflow_dispatch:
+    inputs:
+      build_native:
+        description: Also rebuild experimental native AirportMarvell for Sequoia
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  recovery-driver:
+    name: Build MarvellW8897 and Recovery connection utility (x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Select Sequoia 15.4 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d /Applications/Xcode_16.3.app
+          sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+      - name: Clone upstream and its pinned submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --recurse-submodules https://github.com/samjay22/MarvellW8897.git driver
+          cd driver
+          git rev-parse HEAD
+          git submodule status --recursive
+      - name: Compile kernel extension
+        shell: bash
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          xcodebuild -project MarvellW8897.xcodeproj -scheme MarvellW8897Kext \
+            -configuration Release -derivedDataPath build/xcode \
+            -arch x86_64 CODE_SIGNING_ALLOWED=NO build
+      - name: Compile command-line Wi-Fi connection helper
+        shell: bash
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          xcrun --sdk macosx clang++ -std=c++17 -arch x86_64 \
+            -mmacosx-version-min=15.0 -I. -IContents/MacOS \
+            -I MarvellW8897Kext \
+            local-test/marvell_fwupload.cpp -framework IOKit \
+            -framework CoreFoundation -o stage/marvell_fwupload
+          xcrun lipo -verify_arch x86_64 stage/marvell_fwupload
+      - name: Package and validate
+        shell: bash
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          KEXT="$(find build/xcode/Build/Products -type d -name MarvellW8897Kext.kext -print -quit)"
+          test -n "$KEXT"
+          test -f "$KEXT/Contents/Info.plist"
+          EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$KEXT/Contents/Info.plist")"
+          xcrun lipo -verify_arch x86_64 "$KEXT/Contents/MacOS/$EXEC"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$KEXT/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities' "$KEXT/Contents/Info.plist"
+          ditto "$KEXT" "stage/MarvellW8897Kext.kext"
+          cp scripts/marvell_recovery_connect.sh stage/
+          if [ -f scripts/marvell_recovery_watchdog.sh ]; then
+            cp scripts/marvell_recovery_watchdog.sh stage/
+          fi
+          cp LICENSE stage/
+          { echo 'https://github.com/samjay22/MarvellW8897'; git rev-parse HEAD; git submodule status --recursive; } > stage/source-revision.txt
+          chmod +x stage/marvell_fwupload stage/*.sh
+          ditto -c -k --keepParent stage ../Surface-Marvell-Recovery-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Surface-Marvell-Recovery-x86_64
+          path: Surface-Marvell-Recovery-x86_64.zip
+          if-no-files-found: error
+
+  native-driver:
+    name: Independently rebuild AirportMarvell (Sequoia)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_native
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - name: Select documented Xcode version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d /Applications/Xcode_26.6.app
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+      - name: Prepare pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Xiufeng-dev/AirportMarvell.git airport
+          git -C airport checkout --detach 1100bf06a
+          git clone https://github.com/acidanthera/MacKernelSDK.git kernel-sdk
+          git -C kernel-sdk checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          git clone https://github.com/laobamac/itlwm.git itlwm-v2
+          git -C itlwm-v2 checkout --detach 83c423ec5e9791d4f0a5a42cc97e98133642230a
+          if [ -e itlwm-v2/MacKernelSDK ]; then
+            if [ -d itlwm-v2/MacKernelSDK ] && [ -z "$(ls -A itlwm-v2/MacKernelSDK)" ]; then
+              rmdir itlwm-v2/MacKernelSDK
+            else
+              echo 'Unexpected SDK directory; refusing to overwrite' >&2
+              exit 1
+            fi
+          fi
+          ln -s "$PWD/kernel-sdk" itlwm-v2/MacKernelSDK
+      - name: Rebuild from source
+        shell: bash
+        working-directory: airport
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/airport-build-start"
+          AM_TARGET=AirportMarvell-Sequoia bash scripts/build.sh "$GITHUB_WORKSPACE/itlwm-v2"
+          ARCHIVE="$(find release -type f -name '*Sequoia*.zip' -newer "$RUNNER_TEMP/airport-build-start" -print -quit)"
+          test -n "$ARCHIVE"
+          mkdir -p ../native-output/unpacked
+          cp "$ARCHIVE" ../native-output/AirportMarvell-Rebuilt-original.zip
+          ditto -x -k "$ARCHIVE" ../native-output/unpacked
+          KEXT="$(find ../native-output/unpacked -type d -name AirportMarvell.kext -print -quit)"
+          test -n "$KEXT"
+          ditto "$KEXT" ../native-output/AirportMarvell.kext
+          BIN=../native-output/AirportMarvell.kext/Contents/MacOS/AirportMarvell
+          xcrun lipo -verify_arch x86_64 "$BIN"
+          xcrun strip -S "$BIN"
+          xcrun otool -hv "$BIN"
+          xcrun nm -m "$BIN" > "$RUNNER_TEMP/airport-symbols.txt"
+          grep -m 1 '_kmod_info' "$RUNNER_TEMP/airport-symbols.txt"
+          ditto -c -k --keepParent ../native-output/AirportMarvell.kext ../native-output/AirportMarvell-Rebuilt-stripped.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirportMarvell-Rebuilt-Sequoia
+          path: native-output/AirportMarvell-Rebuilt-*.zip
+          if-no-files-found: error
