@@ -56,7 +56,7 @@ jobs:
             -I MarvellW8897Kext \
             local-test/marvell_fwupload.cpp Contents/MacOS/MarvellW8897FirmwareProtocol.cpp -framework IOKit \
             -framework CoreFoundation -o stage/marvell_fwupload
-          xcrun lipo -verify_arch x86_64 stage/marvell_fwupload
+          xcrun lipo stage/marvell_fwupload -verify_arch x86_64
       - name: Package and validate
         shell: bash
         working-directory: driver
@@ -66,7 +66,7 @@ jobs:
           test -n "$KEXT"
           test -f "$KEXT/Contents/Info.plist"
           EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$KEXT/Contents/Info.plist")"
-          xcrun lipo -verify_arch x86_64 "$KEXT/Contents/MacOS/$EXEC"
+          xcrun lipo "$KEXT/Contents/MacOS/$EXEC" -verify_arch x86_64
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$KEXT/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities' "$KEXT/Contents/Info.plist"
           ditto "$KEXT" "stage/MarvellW8897Kext.kext"
@@ -134,7 +134,7 @@ jobs:
           test -n "$KEXT"
           ditto "$KEXT" ../native-output/AirportMarvell.kext
           BIN=../native-output/AirportMarvell.kext/Contents/MacOS/AirportMarvell
-          xcrun lipo -verify_arch x86_64 "$BIN"
+          xcrun lipo "$BIN" -verify_arch x86_64
           xcrun strip -S "$BIN"
           xcrun otool -hv "$BIN"
           xcrun nm -m "$BIN" > "$RUNNER_TEMP/airport-symbols.txt"
