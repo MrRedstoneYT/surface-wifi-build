@@ -1,0 +1,41 @@
+name: Fetch Surface Sonoma EFI dependencies
+on:
+  push:
+    paths:
+      - '.github/workflows/surface-sonoma-dependencies.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download pinned upstream release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p downloads
+          gh release download 1.0.8 --repo acidanthera/OpenCorePkg --pattern '*RELEASE.zip' --dir downloads
+          gh release download 1.7.2 --repo acidanthera/Lilu --pattern '*RELEASE.zip' --dir downloads
+          gh release download 1.7.1 --repo acidanthera/WhateverGreen --pattern '*RELEASE.zip' --dir downloads
+          gh release download 1.3.8 --repo acidanthera/VirtualSMC --pattern '*RELEASE.zip' --dir downloads
+          gh release download 1.9.8 --repo acidanthera/AppleALC --pattern '*RELEASE.zip' --dir downloads
+          name='AirportMarvell-88W8897-macOS14.4-Sonoma-20261221-V1.1.0-Release.zip'
+          tag=$(gh api repos/Xiufeng-dev/AirportMarvell/releases --paginate --jq '.[] | select(any(.assets[]; .name == "'"$name"'")) | .tag_name' | head -1)
+          if [ -n "$tag" ]; then
+            gh release download "$tag" --repo Xiufeng-dev/AirportMarvell --pattern "$name" --dir downloads
+          else
+            echo "Sonoma AirportMarvell release asset not found" >&2
+          fi
+          ls -lh downloads
+          (cd downloads && sha256sum *.zip > SHA256SUMS)
+      - name: Upload upstream dependency archives
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surface-sonoma-dependencies
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 2
