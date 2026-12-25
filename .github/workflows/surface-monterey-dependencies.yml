@@ -1,0 +1,30 @@
+name: Fetch Monterey Marvell driver
+on:
+  push:
+    paths:
+      - '.github/workflows/surface-monterey-dependencies.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download Monterey release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p downloads
+          name='AirportMarvell-88W8897-macOS12-Monterey-20261221-V1.1.0-Release.zip'
+          tag=$(gh api repos/Xiufeng-dev/AirportMarvell/releases --paginate --jq '.[] | select(any(.assets[]; .name == "'"$name"'")) | .tag_name' | head -1)
+          test -n "$tag"
+          gh release download "$tag" --repo Xiufeng-dev/AirportMarvell --pattern "$name" --dir downloads
+          (cd downloads && sha256sum *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: surface-monterey-dependencies
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 2
