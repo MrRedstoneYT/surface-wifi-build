@@ -163,7 +163,7 @@ jobs:
           PY
           plutil -lint AirportMarvell-Sequoia.kext/Contents/Info.plist
           BIN=AirportMarvell-Sequoia.kext/Contents/MacOS/AirportMarvell
-          xcrun lipo -verify_arch x86_64 "$BIN"
+          xcrun lipo "$BIN" -verify_arch x86_64
           grep -aqF 'mw8897.wcl.scanRequest' "$BIN"
           grep -aqF 'mw8897.wcl.scanCompletion' "$BIN"
           cp "$GITHUB_WORKSPACE/wcl-fix.patch" .
