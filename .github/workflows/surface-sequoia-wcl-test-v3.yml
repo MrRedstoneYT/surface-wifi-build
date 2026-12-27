@@ -1,0 +1,376 @@
+name: Experimental Surface Sequoia WCL join test v3
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/surface-sequoia-wcl-test-v3.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-sequoia:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+      - name: Fetch pinned source and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Xiufeng-dev/AirportMarvell.git airport
+          git -C airport checkout --detach a92ad7d259a8a123db9833163929f775a948bcb2
+          git clone https://github.com/acidanthera/MacKernelSDK.git kernel-sdk
+          git -C kernel-sdk checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          git clone https://github.com/laobamac/itlwm.git itlwm-v2
+          git -C itlwm-v2 checkout --detach 83c423ec5e9791d4f0a5a42cc97e98133642230a
+          if [ -e itlwm-v2/MacKernelSDK ]; then
+            rmdir itlwm-v2/MacKernelSDK
+          fi
+          ln -s "$PWD/kernel-sdk" itlwm-v2/MacKernelSDK
+      - name: Apply Sequoia WCL experimental patch
+        shell: bash
+        working-directory: airport
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          hal = root / "hal_mw8897"
+          
+          def edit(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(source.replace(old, new, 1))
+          
+          # Report actual Marvell firmware readiness, rather than the net80211
+          # IFF_RUNNING bit used by the Intel HAL on which WCL was based.
+          edit(hal / "Marvell8897.hpp",
+              "    bool     mwAssociationBusy() const { return fSoftc.assocPending != 0; }",
+              """    bool     mwAssociationBusy() const { return fSoftc.assocPending != 0; }
+          #ifdef AIRPORT_WCL
+              bool wclRadioReady() const {
+                  return fSoftc.attached && fSoftc.enabled && fSoftc.radioUp &&
+                         fSoftc.scanDone && !fSoftc.radioDegraded && !fSoftc.serviceStop &&
+                         !fSoftc.resumeReinit;
+              }
+          #endif""")
+          
+          edit(wcl,
+              """    if (!(ic->ic_if.if_flags & IFF_RUNNING))
+                  return kIOReturnNotReady;""",
+              """    instance->setProperty("mw8897.wcl.scanRequest", "entered");
+              auto radio = instance->marvell();
+              if (!radio || !radio->wclRadioReady()) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "radio-not-ready");
+                  return kIOReturnNotReady;
+              }""")
+          
+          # Marvell's S_SCAN is an idle/cache state, not proof of an active sweep.
+          # Its mwNewState() queues work when re-entered with S_SCAN.
+          edit(wcl,
+              """    } else if (ic->ic_state != IEEE80211_S_SCAN) {
+                  int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);""",
+              """    } else {
+                  scanSkipCompletion = false;
+                  instance->setProperty("mw8897.wcl.scanRequest", "queued");
+                  int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);""")
+          
+          edit(wcl,
+              """    if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {""",
+              """    auto radio = instance->marvell();
+              instance->setProperty("mw8897.wcl.joinRequest", "entered");
+              if (!supported || !radio || !radio->wclRadioReady() || joinPending || scanPending) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "rejected");""")
+          
+          edit(wcl,
+              """    if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {""",
+              """    instance->setProperty("mw8897.wcl.joinRequest", "queued");
+              if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {""")
+          
+          # Complete a disconnected WCL refresh, not just the legacy BGSCAN path.
+          edit(hal / "scan.cpp",
+              '    MWLOG("refresh: scan %s, ic_tree aps=%u", ok ? "ok" : "failed", fSoftc.scanAps);',
+              """#ifdef AIRPORT_WCL
+              else if (ok && fSoftc.ic.ic_wcl_scan_requested && fSoftc.ic.ic_event_handler)
+                  fSoftc.ic.ic_event_handler(&fSoftc.ic, IEEE80211_EVT_SCAN_DONE, nullptr);
+          #endif
+              MWLOG("refresh: scan %s, ic_tree aps=%u", ok ? "ok" : "failed", fSoftc.scanAps);""")
+          
+          edit(wcl,
+              """    scanPending = false;
+              scanCompleted = false;
+              scanSource->cancelTimeout();""",
+              """    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");
+              scanPending = false;
+              scanCompleted = false;
+              scanSource->cancelTimeout();""")
+          
+          # Keep all frame formats and security negotiation unchanged.  Emit the
+          # native readiness event once cold firmware initialization has completed.
+          edit(hal / "init.cpp",
+              """    /* Release last: everything above touches the rings. */
+              mwChipPut(&fSoftc, gate);""",
+              """    /* Release last: everything above touches the rings. */
+              mwChipPut(&fSoftc, gate);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.radioUp && !fSoftc.radioDegraded && !fSoftc.scanStop &&
+                  fSoftc.ic.ic_event_handler) {
+                  fSoftc.ic.ic_event_handler(&fSoftc.ic, IEEE80211_EVT_DRIVER_READY, nullptr);
+              }
+          #endif""")
+          # The Marvell HAL attach clears its entire softc, including ic_event_handler.
+          # Install the callback after attach succeeds, before starting the HAL worker.
+          v2 = root / "overlay/AirportMarvell/AirportMarvellV2.cpp"
+          edit(v2,
+              "    fHalService->get80211Controller()->ic_event_handler = eventHandler;\n",
+              "")
+          edit(v2,
+              "    fWatchdogWorkLoop = IOWorkLoop::workLoop();",
+              """    // HAL attach clears fSoftc; register the callback after attach.
+              fHalService->get80211Controller()->ic_event_handler = eventHandler;
+              setProperty("mw8897.wcl.eventHandler", "installed");
+              fWatchdogWorkLoop = IOWorkLoop::workLoop();""")
+          
+          edit(wcl,
+              '    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");',
+              """    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");
+              instance->setProperty("mw8897.wcl.scanCompletionCode", static_cast<UInt32>(status), 32);""")
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          v2 = root / "overlay/AirportMarvell/AirportMarvellV2.cpp"
+          legacy = root / "overlay/AirportMarvell/AirportMarvellSkywalkInterface.cpp"
+          hal = root / "hal_mw8897/join.cpp"
+          
+          def edit(path, old, new):
+              s = path.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(s.replace(old, new, 1))
+          
+          # Identify whether WCL ever invokes the native association method,
+          # and record its eventual return code, including early validation failures.
+          edit(wcl,
+              """IOReturn AirportMarvellSkywalkInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
+          {
+              return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(1), request);
+          }""",
+              """IOReturn AirportMarvellSkywalkInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
+          {
+              instance->setProperty("mw8897.wcl.joinEntry", "native");
+              if (!_fCommandGate)
+                  return kIOReturnNotReady;
+              IOReturn status = _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(1), request);
+              instance->setProperty("mw8897.wcl.joinReturn", static_cast<UInt32>(status), 32);
+              return status;
+          }""")
+          
+          edit(wcl,
+              """    AirportWCL::JoinRequest join;
+              if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+                  return kIOReturnBadArgument;
+              }
+              return startWCLJoin(join);""",
+              """    AirportWCL::JoinRequest join = {};
+              instance->setProperty("mw8897.wcl.joinRequest", "decoding");
+              // Only the non-secret scalar fields already read by decodeJoin.
+              if (request) {
+                  const auto bytes = reinterpret_cast<const uint8_t *>(request);
+                  instance->setProperty("mw8897.wcl.joinLowerAuth", AirportWCL::read32(bytes + 0x10), 32);
+                  instance->setProperty("mw8897.wcl.joinUpperAuth", AirportWCL::read32(bytes + 0x14), 32);
+                  instance->setProperty("mw8897.wcl.joinSsidLength", AirportWCL::read32(bytes + 0x1c), 32);
+                  instance->setProperty("mw8897.wcl.joinKeyLength", AirportWCL::read32(bytes + 0x44), 32);
+                  instance->setProperty("mw8897.wcl.joinKeyCipher", AirportWCL::read32(bytes + 0x48), 32);
+                  instance->setProperty("mw8897.wcl.joinRsnLength", static_cast<UInt32>(AirportWCL::read16(bytes + 0xd4)), 32);
+                  instance->setProperty("mw8897.wcl.joinCandidateCount", AirportWCL::read32(bytes + 0x214), 32);
+              }
+              if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "decode-rejected");
+                  explicit_bzero(&join, sizeof(join));
+                  return kIOReturnBadArgument;
+              }
+              return startWCLJoin(join);""")
+          
+          edit(wcl,
+              """    bool supported = auth != AirportWCL::LegacyAuth::Invalid;
+              ieee80211com *ic = fHalService->get80211Controller();""",
+              """    bool supported = auth != AirportWCL::LegacyAuth::Invalid;
+              instance->setProperty("mw8897.wcl.joinAuthClass", static_cast<UInt32>(auth), 32);
+              ieee80211com *ic = fHalService->get80211Controller();""")
+          
+          edit(wcl,
+              """        joinDeferred = joinPending = true;
+                  joinTimer->setTimeoutMS(30000);""",
+              """        joinDeferred = joinPending = true;
+                  instance->setProperty("mw8897.wcl.joinRequest", "deferred-mac");
+                  joinTimer->setTimeoutMS(30000);""")
+          
+          edit(wcl,
+              """        instance->setProperty("mw8897.wcl.joinRequest", "rejected");
+                  explicit_bzero(&join, sizeof(join));""",
+              """        instance->setProperty("mw8897.wcl.joinRequest",
+                      !supported ? "unsupported-auth" :
+                      !radio || !radio->wclRadioReady() ? "radio-not-ready" :
+                      joinPending ? "join-busy" : "scan-busy");
+                  explicit_bzero(&join, sizeof(join));""")
+          
+          edit(wcl,
+              """    if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+                  joinPending = false;""",
+              """    if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "state-error");
+                  joinPending = false;""")
+          
+          edit(wcl,
+              """    AirportWCL::ConnectionEvent event = {};
+              event.status = status;""",
+              """    instance->setProperty("mw8897.wcl.joinCompletion", status ? "error" : "success");
+              instance->setProperty("mw8897.wcl.joinStatus", static_cast<UInt32>(status), 32);
+              instance->setProperty("mw8897.wcl.joinReason", static_cast<UInt32>(reason), 32);
+              instance->setProperty("mw8897.wcl.joinDriverStatus", static_cast<UInt32>(driverStatus), 32);
+              AirportWCL::ConnectionEvent event = {};
+              event.status = status;""")
+          
+          edit(wcl,
+              """        case IEEE80211_EVT_STA_ASSOC_DONE:
+                      if (joinPending && !assocNotified) {""",
+              """        case IEEE80211_EVT_STA_ASSOC_DONE:
+                      instance->setProperty("mw8897.wcl.assocEvent", static_cast<UInt32>(ic->ic_assoc_status), 32);
+                      if (joinPending && !assocNotified) {""")
+          
+          # The HAL's firmware-driven association skips net80211's management-frame
+          # association response, which would normally emit IEEE80211_EVT_STA_ASSOC_DONE.
+          # Send the native notification only after mwAssociate really succeeded.
+          # Do not change the existing controlled-port/key-handshake behavior.
+          edit(hal,
+              """    ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+              ieee80211_set_link_state(ic, LINK_STATE_UP);
+              MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN, link up", fSoftc.assocAid);
+          
+              itlwm_post_ssid_changed(getController());
+              itlwm_post_assoc_done(getController());""",
+              """#ifdef AIRPORT_WCL
+              ic->ic_assoc_status = 0;
+          #endif
+              ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.assocAid && ic->ic_event_handler)
+                  ic->ic_event_handler(ic, IEEE80211_EVT_STA_ASSOC_DONE, nullptr);
+          #endif
+              ieee80211_set_link_state(ic, LINK_STATE_UP);
+              MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN, link up", fSoftc.assocAid);
+          
+          #ifndef AIRPORT_WCL
+              itlwm_post_ssid_changed(getController());
+              itlwm_post_assoc_done(getController());
+          #endif""")
+          
+          # Diagnose the pre-association MAC phase without changing the requested
+          # address, pretending an update succeeded, or weakening authentication.
+          edit(v2,
+              """    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+              if (update == AirportWCL::MacUpdate::Invalid)
+                  return kIOReturnBadArgument;
+              if (update == AirportWCL::MacUpdate::Busy) {
+                  return kIOReturnBusy;
+              }""",
+              """    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+              setProperty("mw8897.wcl.macRequest",
+                  update == AirportWCL::MacUpdate::Invalid ? "invalid" :
+                  update == AirportWCL::MacUpdate::Busy ? "busy" :
+                  update == AirportWCL::MacUpdate::Unchanged ? "unchanged" : "change");
+              setProperty("mw8897.wcl.macIfFlags", static_cast<UInt32>(ic->ic_if.if_flags), 32);
+              auto radio = marvell();
+              setProperty("mw8897.wcl.macRadioReady", radio && radio->wclRadioReady() ? 1 : 0, 32);
+              if (update == AirportWCL::MacUpdate::Invalid)
+                  return kIOReturnBadArgument;
+              if (update == AirportWCL::MacUpdate::Busy) {
+                  return kIOReturnBusy;
+              }""")
+          
+          edit(v2,
+              """    if (error)
+                  return kIOReturnError;
+              bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);""",
+              """    setProperty("mw8897.wcl.macBsdResult", static_cast<UInt32>(error), 32);
+              if (error)
+                  return kIOReturnError;
+              bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);""")
+          
+          edit(legacy,
+              """setASSOCIATE(struct apple80211_assoc_data *ad)
+          {
+              XYLog(""",
+              """setASSOCIATE(struct apple80211_assoc_data *ad)
+          {
+          #ifdef AIRPORT_WCL
+              instance->setProperty("mw8897.wcl.joinEntry", "legacy");
+          #endif
+              if (!ad)
+                  return kIOReturnBadArgument;
+              XYLog(""")
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/wcl-fix.patch"
+          git -c user.name="Surface Wi-Fi test builder" -c user.email="builder@users.noreply.github.com" add kext
+          git -c user.name="Surface Wi-Fi test builder" -c user.email="builder@users.noreply.github.com" commit -m "Experimental WCL scan, native association event, and join diagnostics"
+      - name: Build x86_64 Sequoia kext and fix 24.6.0 dependencies
+        shell: bash
+        working-directory: airport
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/build-start"
+          AM_TARGET=AirportMarvell-Sequoia bash scripts/build.sh "$GITHUB_WORKSPACE/itlwm-v2"
+          ARCHIVE="$(find release -type f -name '*Sequoia*.zip' -newer "$RUNNER_TEMP/build-start" -print -quit)"
+          test -n "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/native-unpacked" "$GITHUB_WORKSPACE/wcl-output"
+          ditto -x -k "$ARCHIVE" "$RUNNER_TEMP/native-unpacked"
+          KEXT="$(find "$RUNNER_TEMP/native-unpacked" -type d -name AirportMarvell.kext -print -quit)"
+          test -n "$KEXT"
+          ditto "$KEXT" "$GITHUB_WORKSPACE/wcl-output/AirportMarvell-Sequoia.kext"
+          cd "$GITHUB_WORKSPACE/wcl-output"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          p = Path("AirportMarvell-Sequoia.kext/Contents/Info.plist")
+          with p.open("rb") as f:
+              info = plistlib.load(f)
+          assert info["CFBundleIdentifier"] == "com.xiufeng-dev.AirportMarvell"
+          info["OSBundleLibraries"]["com.apple.driver.AppleACPIPlatform"] = "6.1"
+          info["OSBundleLibraries"]["com.apple.kpi.unsupported"] = "24.6.0"
+          with p.open("wb") as f:
+              plistlib.dump(info, f)
+          PY
+          plutil -lint AirportMarvell-Sequoia.kext/Contents/Info.plist
+          BIN=AirportMarvell-Sequoia.kext/Contents/MacOS/AirportMarvell
+          xcrun lipo "$BIN" -verify_arch x86_64
+          grep -aqF 'mw8897.wcl.scanRequest' "$BIN"
+          grep -aqF 'mw8897.wcl.scanCompletion' "$BIN"
+          grep -aqF 'mw8897.wcl.eventHandler' "$BIN"
+          grep -aqF 'mw8897.wcl.joinEntry' "$BIN"
+          grep -aqF 'mw8897.wcl.macRadioReady' "$BIN"
+          grep -aqF 'mw8897.wcl.assocEvent' "$BIN"
+          cp "$GITHUB_WORKSPACE/wcl-fix.patch" .
+          ditto -c -k --keepParent AirportMarvell-Sequoia.kext AirportMarvell-Sequoia-WCL-Test-v3.zip
+          shasum -a 256 AirportMarvell-Sequoia-WCL-Test-v3.zip > SHA256SUMS
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirportMarvell-Sequoia-WCL-Test-v3
+          path: |
+            wcl-output/AirportMarvell-Sequoia-WCL-Test-v3.zip
+            wcl-output/wcl-fix.patch
+            wcl-output/SHA256SUMS
+          if-no-files-found: error
