@@ -1,0 +1,1509 @@
+name: Experimental Surface Sequoia WCL scan recovery test v8
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/surface-sequoia-wcl-test-v8.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-sequoia:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+      - name: Fetch pinned source and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Xiufeng-dev/AirportMarvell.git airport
+          git -C airport checkout --detach a92ad7d259a8a123db9833163929f775a948bcb2
+          git clone https://github.com/acidanthera/MacKernelSDK.git kernel-sdk
+          git -C kernel-sdk checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          git clone https://github.com/laobamac/itlwm.git itlwm-v2
+          git -C itlwm-v2 checkout --detach 83c423ec5e9791d4f0a5a42cc97e98133642230a
+          if [ -e itlwm-v2/MacKernelSDK ]; then
+            rmdir itlwm-v2/MacKernelSDK
+          fi
+          ln -s "$PWD/kernel-sdk" itlwm-v2/MacKernelSDK
+      - name: Apply Sequoia WCL experimental patch
+        shell: bash
+        working-directory: airport
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          hal = root / "hal_mw8897"
+          
+          def edit(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(source.replace(old, new, 1))
+          
+          # Report actual Marvell firmware readiness, rather than the net80211
+          # IFF_RUNNING bit used by the Intel HAL on which WCL was based.
+          edit(hal / "Marvell8897.hpp",
+              "    bool     mwAssociationBusy() const { return fSoftc.assocPending != 0; }",
+              """    bool     mwAssociationBusy() const { return fSoftc.assocPending != 0; }
+          #ifdef AIRPORT_WCL
+              bool wclRadioReady() const {
+                  return fSoftc.attached && fSoftc.enabled && fSoftc.radioUp &&
+                         fSoftc.scanDone && !fSoftc.radioDegraded && !fSoftc.serviceStop &&
+                         !fSoftc.resumeReinit;
+              }
+          #endif""")
+          
+          edit(wcl,
+              """    if (!(ic->ic_if.if_flags & IFF_RUNNING))
+                  return kIOReturnNotReady;""",
+              """    instance->setProperty("mw8897.wcl.scanRequest", "entered");
+              auto radio = instance->marvell();
+              if (!radio || !radio->wclRadioReady()) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "radio-not-ready");
+                  return kIOReturnNotReady;
+              }""")
+          
+          # Marvell's S_SCAN is an idle/cache state, not proof of an active sweep.
+          # Its mwNewState() queues work when re-entered with S_SCAN.
+          edit(wcl,
+              """    } else if (ic->ic_state != IEEE80211_S_SCAN) {
+                  int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);""",
+              """    } else {
+                  scanSkipCompletion = false;
+                  instance->setProperty("mw8897.wcl.scanRequest", "queued");
+                  int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);""")
+          
+          edit(wcl,
+              """    if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {""",
+              """    auto radio = instance->marvell();
+              instance->setProperty("mw8897.wcl.joinRequest", "entered");
+              if (!supported || !radio || !radio->wclRadioReady() || joinPending || scanPending) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "rejected");""")
+          
+          edit(wcl,
+              """    if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {""",
+              """    instance->setProperty("mw8897.wcl.joinRequest", "queued");
+              if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {""")
+          
+          # Complete a disconnected WCL refresh, not just the legacy BGSCAN path.
+          edit(hal / "scan.cpp",
+              '    MWLOG("refresh: scan %s, ic_tree aps=%u", ok ? "ok" : "failed", fSoftc.scanAps);',
+              """#ifdef AIRPORT_WCL
+              else if (ok && fSoftc.ic.ic_wcl_scan_requested && fSoftc.ic.ic_event_handler)
+                  fSoftc.ic.ic_event_handler(&fSoftc.ic, IEEE80211_EVT_SCAN_DONE, nullptr);
+          #endif
+              MWLOG("refresh: scan %s, ic_tree aps=%u", ok ? "ok" : "failed", fSoftc.scanAps);""")
+          
+          edit(wcl,
+              """    scanPending = false;
+              scanCompleted = false;
+              scanSource->cancelTimeout();""",
+              """    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");
+              scanPending = false;
+              scanCompleted = false;
+              scanSource->cancelTimeout();""")
+          
+          # Keep all frame formats and security negotiation unchanged.  Emit the
+          # native readiness event once cold firmware initialization has completed.
+          edit(hal / "init.cpp",
+              """    /* Release last: everything above touches the rings. */
+              mwChipPut(&fSoftc, gate);""",
+              """    /* Release last: everything above touches the rings. */
+              mwChipPut(&fSoftc, gate);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.radioUp && !fSoftc.radioDegraded && !fSoftc.scanStop &&
+                  fSoftc.ic.ic_event_handler) {
+                  fSoftc.ic.ic_event_handler(&fSoftc.ic, IEEE80211_EVT_DRIVER_READY, nullptr);
+              }
+          #endif""")
+          # The Marvell HAL attach clears its entire softc, including ic_event_handler.
+          # Install the callback after attach succeeds, before starting the HAL worker.
+          v2 = root / "overlay/AirportMarvell/AirportMarvellV2.cpp"
+          edit(v2,
+              "    fHalService->get80211Controller()->ic_event_handler = eventHandler;\n",
+              "")
+          edit(v2,
+              "    fWatchdogWorkLoop = IOWorkLoop::workLoop();",
+              """    // HAL attach clears fSoftc; register the callback after attach.
+              fHalService->get80211Controller()->ic_event_handler = eventHandler;
+              setProperty("mw8897.wcl.eventHandler", "installed");
+              fWatchdogWorkLoop = IOWorkLoop::workLoop();""")
+          
+          edit(wcl,
+              '    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");',
+              """    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");
+              instance->setProperty("mw8897.wcl.scanCompletionCode", static_cast<UInt32>(status), 32);""")
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          v2 = root / "overlay/AirportMarvell/AirportMarvellV2.cpp"
+          legacy = root / "overlay/AirportMarvell/AirportMarvellSkywalkInterface.cpp"
+          hal = root / "hal_mw8897/join.cpp"
+          
+          def edit(path, old, new):
+              s = path.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(s.replace(old, new, 1))
+          
+          # Identify whether WCL ever invokes the native association method,
+          # and record its eventual return code, including early validation failures.
+          edit(wcl,
+              """IOReturn AirportMarvellSkywalkInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
+          {
+              return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(1), request);
+          }""",
+              """IOReturn AirportMarvellSkywalkInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
+          {
+              instance->setProperty("mw8897.wcl.joinEntry", "native");
+              if (!_fCommandGate)
+                  return kIOReturnNotReady;
+              IOReturn status = _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(1), request);
+              instance->setProperty("mw8897.wcl.joinReturn", static_cast<UInt32>(status), 32);
+              return status;
+          }""")
+          
+          edit(wcl,
+              """    AirportWCL::JoinRequest join;
+              if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+                  return kIOReturnBadArgument;
+              }
+              return startWCLJoin(join);""",
+              """    AirportWCL::JoinRequest join = {};
+              instance->setProperty("mw8897.wcl.joinRequest", "decoding");
+              // Only the non-secret scalar fields already read by decodeJoin.
+              if (request) {
+                  const auto bytes = reinterpret_cast<const uint8_t *>(request);
+                  instance->setProperty("mw8897.wcl.joinLowerAuth", AirportWCL::read32(bytes + 0x10), 32);
+                  instance->setProperty("mw8897.wcl.joinUpperAuth", AirportWCL::read32(bytes + 0x14), 32);
+                  instance->setProperty("mw8897.wcl.joinSsidLength", AirportWCL::read32(bytes + 0x1c), 32);
+                  instance->setProperty("mw8897.wcl.joinKeyLength", AirportWCL::read32(bytes + 0x44), 32);
+                  instance->setProperty("mw8897.wcl.joinKeyCipher", AirportWCL::read32(bytes + 0x48), 32);
+                  instance->setProperty("mw8897.wcl.joinRsnLength", static_cast<UInt32>(AirportWCL::read16(bytes + 0xd4)), 32);
+                  instance->setProperty("mw8897.wcl.joinCandidateCount", AirportWCL::read32(bytes + 0x214), 32);
+              }
+              if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "decode-rejected");
+                  explicit_bzero(&join, sizeof(join));
+                  return kIOReturnBadArgument;
+              }
+              return startWCLJoin(join);""")
+          
+          edit(wcl,
+              """    bool supported = auth != AirportWCL::LegacyAuth::Invalid;
+              ieee80211com *ic = fHalService->get80211Controller();""",
+              """    bool supported = auth != AirportWCL::LegacyAuth::Invalid;
+              instance->setProperty("mw8897.wcl.joinAuthClass", static_cast<UInt32>(auth), 32);
+              ieee80211com *ic = fHalService->get80211Controller();""")
+          
+          edit(wcl,
+              """        joinDeferred = joinPending = true;
+                  joinTimer->setTimeoutMS(30000);""",
+              """        joinDeferred = joinPending = true;
+                  instance->setProperty("mw8897.wcl.joinRequest", "deferred-mac");
+                  joinTimer->setTimeoutMS(30000);""")
+          
+          edit(wcl,
+              """        instance->setProperty("mw8897.wcl.joinRequest", "rejected");
+                  explicit_bzero(&join, sizeof(join));""",
+              """        instance->setProperty("mw8897.wcl.joinRequest",
+                      !supported ? "unsupported-auth" :
+                      !radio || !radio->wclRadioReady() ? "radio-not-ready" :
+                      joinPending ? "join-busy" : "scan-busy");
+                  explicit_bzero(&join, sizeof(join));""")
+          
+          edit(wcl,
+              """    if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+                  joinPending = false;""",
+              """    if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+                  instance->setProperty("mw8897.wcl.joinRequest", "state-error");
+                  joinPending = false;""")
+          
+          edit(wcl,
+              """    AirportWCL::ConnectionEvent event = {};
+              event.status = status;""",
+              """    instance->setProperty("mw8897.wcl.joinCompletion", status ? "error" : "success");
+              instance->setProperty("mw8897.wcl.joinStatus", static_cast<UInt32>(status), 32);
+              instance->setProperty("mw8897.wcl.joinReason", static_cast<UInt32>(reason), 32);
+              instance->setProperty("mw8897.wcl.joinDriverStatus", static_cast<UInt32>(driverStatus), 32);
+              AirportWCL::ConnectionEvent event = {};
+              event.status = status;""")
+          
+          edit(wcl,
+              """        case IEEE80211_EVT_STA_ASSOC_DONE:
+                      if (joinPending && !assocNotified) {""",
+              """        case IEEE80211_EVT_STA_ASSOC_DONE:
+                      instance->setProperty("mw8897.wcl.assocEvent", static_cast<UInt32>(ic->ic_assoc_status), 32);
+                      if (joinPending && !assocNotified) {""")
+          
+          # The HAL's firmware-driven association skips net80211's management-frame
+          # association response, which would normally emit IEEE80211_EVT_STA_ASSOC_DONE.
+          # Send the native notification only after mwAssociate really succeeded.
+          # Do not change the existing controlled-port/key-handshake behavior.
+          edit(hal,
+              """    ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+              ieee80211_set_link_state(ic, LINK_STATE_UP);
+              MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN, link up", fSoftc.assocAid);
+          
+              itlwm_post_ssid_changed(getController());
+              itlwm_post_assoc_done(getController());""",
+              """#ifdef AIRPORT_WCL
+              ic->ic_assoc_status = 0;
+          #endif
+              ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.assocAid && ic->ic_event_handler)
+                  ic->ic_event_handler(ic, IEEE80211_EVT_STA_ASSOC_DONE, nullptr);
+          #endif
+              ieee80211_set_link_state(ic, LINK_STATE_UP);
+              MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN, link up", fSoftc.assocAid);
+          
+          #ifndef AIRPORT_WCL
+              itlwm_post_ssid_changed(getController());
+              itlwm_post_assoc_done(getController());
+          #endif""")
+          
+          # Diagnose the pre-association MAC phase without changing the requested
+          # address, pretending an update succeeded, or weakening authentication.
+          edit(v2,
+              """    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+              if (update == AirportWCL::MacUpdate::Invalid)
+                  return kIOReturnBadArgument;
+              if (update == AirportWCL::MacUpdate::Busy) {
+                  return kIOReturnBusy;
+              }""",
+              """    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+              setProperty("mw8897.wcl.macRequest",
+                  update == AirportWCL::MacUpdate::Invalid ? "invalid" :
+                  update == AirportWCL::MacUpdate::Busy ? "busy" :
+                  update == AirportWCL::MacUpdate::Unchanged ? "unchanged" : "change");
+              setProperty("mw8897.wcl.macIfFlags", static_cast<UInt32>(ic->ic_if.if_flags), 32);
+              auto radio = marvell();
+              setProperty("mw8897.wcl.macRadioReady", radio && radio->wclRadioReady() ? 1 : 0, 32);
+              if (update == AirportWCL::MacUpdate::Invalid)
+                  return kIOReturnBadArgument;
+              if (update == AirportWCL::MacUpdate::Busy) {
+                  return kIOReturnBusy;
+              }""")
+          
+          edit(v2,
+              """    if (error)
+                  return kIOReturnError;
+              bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);""",
+              """    setProperty("mw8897.wcl.macBsdResult", static_cast<UInt32>(error), 32);
+              if (error)
+                  return kIOReturnError;
+              bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);""")
+          
+          edit(legacy,
+              """setASSOCIATE(struct apple80211_assoc_data *ad)
+          {
+              XYLog(""",
+              """setASSOCIATE(struct apple80211_assoc_data *ad)
+          {
+          #ifdef AIRPORT_WCL
+              instance->setProperty("mw8897.wcl.joinEntry", "legacy");
+          #endif
+              if (!ad)
+                  return kIOReturnBadArgument;
+              XYLog(""")
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          v2 = root / "overlay/AirportMarvell/AirportMarvellV2.cpp"
+          header = root / "hal_mw8897/Marvell8897.hpp"
+          init = root / "hal_mw8897/init.cpp"
+          
+          def edit(path, old, new):
+              s = path.read_text()
+              if s.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(s.replace(old, new, 1))
+          
+          # The full-MAC Marvell HAL sets IFF_UP, but never relies on IFF_RUNNING
+          # to signal firmware readiness. Use the same readiness predicate as scans.
+          edit(header,
+              """#ifdef AIRPORT_WCL
+              bool wclRadioReady() const {""",
+              """#ifdef AIRPORT_WCL
+              IOReturn wclSetMacAddress(const UInt8 *address);
+              bool wclRadioReady() const {""")
+          
+          # The boot path is allowed to wait for interface publication. A live WCL
+          # callback must never sleep for the boot-only 60 second interface wait.
+          edit(header, "    bool   mwPublishMac();",
+                       "    bool   mwPublishMac(bool waitForIfnet = true);")
+          edit(init, "Marvell8897::mwPublishMac()",
+                     "Marvell8897::mwPublishMac(bool waitForIfnet)")
+          edit(init,
+              "    if (!ic->ic_ac.ac_if.iface && !itlwm_attach_ready(ctl)) return false;",
+              "    if (!ic->ic_ac.ac_if.iface && (!waitForIfnet || !itlwm_attach_ready(ctl))) return false;")
+          edit(init,
+              "for (unsigned i = 0; i < MwBootPasses && !ifn && !fSoftc.scanStop; ++i)",
+              "for (unsigned i = 0; waitForIfnet && i < MwBootPasses && !ifn && !fSoftc.scanStop; ++i)")
+          
+          # Real firmware MAC programming, using the very same HostCmd structure and
+          # action as hwRadioBringUp. Do not restart the radio or report success for an
+          # address that the firmware has not accepted.
+          edit(init,
+              """bool
+          Marvell8897::hwRadioBringUp()
+          {""",
+              """#ifdef AIRPORT_WCL
+          IOReturn
+          Marvell8897::wclSetMacAddress(const UInt8 *address)
+          {
+              auto ctl = getController();
+              auto &ic = fSoftc.ic;
+              if (!ctl)
+                  return kIOReturnNotReady;
+              if (!address || (address[0] & 1))
+                  return kIOReturnBadArgument;
+              UInt8 bits = 0;
+              for (unsigned i = 0; i < 6; ++i)
+                  bits |= address[i];
+              if (!bits)
+                  return kIOReturnBadArgument;
+          
+              auto iface = ic.ic_ac.ac_if.iface;
+              if (!wclRadioReady() || fSoftc.scanStop || !fSoftc.macValid ||
+                  !iface || !iface->getIfnet()) {
+                  ctl->setProperty("mw8897.wcl.macApplyStage", "not-ready");
+                  return kIOReturnNotReady;
+              }
+              // MAC changes are safe only between associations. WCL must disconnect
+              // first; never change the identity used by an established WPA session.
+              if (fSoftc.assocAid || fSoftc.joinPending || fSoftc.assocPending) {
+                  ctl->setProperty("mw8897.wcl.macApplyStage", "association-busy");
+                  return kIOReturnBusy;
+              }
+              // Do not sleep waiting on a scan that may be publishing WCL events
+              // through the caller's workloop. A busy chip yields a retryable result.
+              const UInt32 gate = mwChipTake(&fSoftc, MW_GATE_JOIN, 0, "wcl-mac");
+              if (!gate) {
+                  ctl->setProperty("mw8897.wcl.macApplyStage", "chip-busy");
+                  return kIOReturnBusy;
+              }
+              if (!wclRadioReady() || fSoftc.scanStop || fSoftc.assocAid ||
+                  fSoftc.joinPending || fSoftc.assocPending) {
+                  mwChipPut(&fSoftc, gate);
+                  ctl->setProperty("mw8897.wcl.macApplyStage", "state-changed");
+                  return kIOReturnBusy;
+              }
+              UInt8 oldMac[6];
+              memcpy(oldMac, fSoftc.mac, sizeof(oldMac));
+              MwMacAddrCmd cmd = {};
+              cmd.action = 1;
+              memcpy(cmd.mac, address, sizeof(cmd.mac));
+              MwCmdReply reply;
+              UInt16 size = 0, result = 0xffff;
+              ctl->setProperty("mw8897.wcl.macApplyStage", "programming");
+              const bool sent = hwSendCommand(HOSTCMD_MAC_ADDRESS, 1,
+                                            sizeof(cmd), &cmd, 500,
+                                            reply, &size, &result);
+              ctl->setProperty("mw8897.wcl.macFirmwareStatus", static_cast<UInt32>(result), 32);
+              if (!sent || result) {
+                  mwChipPut(&fSoftc, gate);
+                  ctl->setProperty("mw8897.wcl.macApplyStage", "firmware-error");
+                  return kIOReturnIOError;
+              }
+              // Update the local address used by the RX path and WPA supplicant, then
+              // publish the identical address to net80211, registry and BSD.
+              memcpy(fSoftc.mac, cmd.mac, sizeof(fSoftc.mac));
+              if (!mwPublishMac(false)) {
+                  // A partial software publication must not be reported as success.
+                  // Restore the former address if the firmware permits it.
+                  memcpy(cmd.mac, oldMac, sizeof(cmd.mac));
+                  MwCmdReply rollback;
+                  UInt16 rollbackSize = 0, rollbackResult = 0xffff;
+                  bool restored = hwSendCommand(HOSTCMD_MAC_ADDRESS, 1, sizeof(cmd),
+                                   &cmd, 500, rollback, &rollbackSize, &rollbackResult)
+                                  && !rollbackResult;
+                  if (restored) {
+                      memcpy(fSoftc.mac, oldMac, sizeof(fSoftc.mac));
+                      restored = mwPublishMac(false);
+                  }
+                  ctl->setProperty("mw8897.wcl.macApplyStage",
+                                   restored ? "publish-error-restored" : "publish-error-rollback-failed");
+                  mwChipPut(&fSoftc, gate);
+                  return kIOReturnIOError;
+              }
+              ic.ic_wcl_mac_reconfig = false; // no asynchronous firmware restart occurred
+              ctl->setProperty("mw8897.wcl.macApplyStage", "applied");
+              mwChipPut(&fSoftc, gate);
+              return kIOReturnSuccess;
+          }
+          #endif
+          
+          bool
+          Marvell8897::hwRadioBringUp()
+          {""")
+          
+          edit(v2,
+              """    bool initializing = (ic->ic_if.if_flags & IFF_UP) && !(ic->ic_if.if_flags & IFF_RUNNING);
+              auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);""",
+              """    auto radio = marvell();
+              bool initializing = !radio || !radio->wclRadioReady();
+              auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);""")
+          
+          edit(v2,
+              """    auto radio = marvell();
+              setProperty("mw8897.wcl.macRadioReady", radio && radio->wclRadioReady() ? 1 : 0, 32);""",
+              """    setProperty("mw8897.wcl.macRadioReady", radio && radio->wclRadioReady() ? 1 : 0, 32);""")
+          
+          edit(v2,
+              """    // WCL calls this directly, bypassing IOEthernetInterface's normal MAC ioctl.
+              // Update the BSD address used by DHCP/ARP as well as the firmware address.
+              errno_t error = ifnet_set_lladdr(bsdInterface->getIfnet(), address, addrBytes);
+              setProperty("mw8897.wcl.macBsdResult", static_cast<UInt32>(error), 32);
+              if (error)
+                  return kIOReturnError;
+              bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);
+              // WCL replays the current address after every driver-available notification.
+              // Keep BSD synchronized, but do not restart firmware for a replay.
+              if (update == AirportWCL::MacUpdate::Unchanged) {
+                  return kIOReturnSuccess;
+              }
+          #endif
+              if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
+          #ifdef AIRPORT_WCL
+              if (ic->ic_if.if_flags & IFF_RUNNING) {
+                  ic->ic_wcl_mac_reconfig = true;
+          #else
+              if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
+          #endif
+                  fHalService->disable(bsdInterface);
+                  fHalService->enable(bsdInterface);
+              }
+              return kIOReturnSuccess;""",
+              """    if (update == AirportWCL::MacUpdate::Unchanged) {
+                  // An address replay requires no firmware work. Preserve the existing
+                  // BSD synchronization, but do not report success if it fails.
+                  errno_t error = ifnet_set_lladdr(bsdInterface->getIfnet(), address, addrBytes);
+                  setProperty("mw8897.wcl.macBsdResult", static_cast<UInt32>(error), 32);
+                  if (error)
+                      return kIOReturnError;
+                  if (!bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes))
+                      return kIOReturnIOError;
+                  return kIOReturnSuccess;
+              }
+              IOReturn status = radio->wclSetMacAddress(address);
+              setProperty("mw8897.wcl.macApplyReturn", static_cast<UInt32>(status), 32);
+              return status;
+          #else
+              if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
+              if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
+                  fHalService->disable(bsdInterface);
+                  fHalService->enable(bsdInterface);
+              }
+              return kIOReturnSuccess;
+          #endif""")
+          
+          from pathlib import Path
+          
+          root = Path("kext/Marvell8897AirportNative")
+          h = root / "hal_mw8897/Marvell8897.hpp"
+          scan = root / "hal_mw8897/scan.cpp"
+          wpa = root / "hal_mw8897/wpa/WpaNative.cpp"
+          wh = root / "overlay/AirportMarvell/AirportMarvellSkywalkInterface.hpp"
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          
+          def edit(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one anchor in {path}: {old[:100]!r}")
+              path.write_text(source.replace(old, new, 1))
+          
+          # FullMAC firmware supplies observed beacon/probe-response metadata in its
+          # scan descriptors, not live 802.11 management frames. Preserve its actual
+          # timestamp, interval and capability instead of inventing a running TSF.
+          edit(h, "    UInt8               ieRsn[MW8897_IE_CACHE_SLOTS];",
+              """    UInt8               ieRsn[MW8897_IE_CACHE_SLOTS];
+          #ifdef AIRPORT_WCL
+              UInt8               ieFixed[MW8897_IE_CACHE_SLOTS][12];
+              UInt64              ieObservedMs[MW8897_IE_CACHE_SLOTS];
+          #endif""")
+          edit(h, "    IOReturn wclSetMacAddress(const UInt8 *address);",
+              """    IOReturn wclSetMacAddress(const UInt8 *address);
+              bool wclCopyAssociatedBeacon(const UInt8 *bssid, UInt8 *frame, UInt32 capacity,
+                                           UInt32 &length, bool &authorized);""")
+          edit(scan, "            fSoftc.ieLen[slot] = (UInt16)ielen;",
+              """            fSoftc.ieLen[slot] = (UInt16)ielen;
+          #ifdef AIRPORT_WCL
+                      memcpy(fSoftc.ieFixed[slot], bss + 7, 12);
+                      fSoftc.ieObservedMs[slot] = mwAbsMs();
+          #endif""")
+          edit(scan, "    memcpy(p + 32, &interval, 2);          /* timestamp stays zero */",
+              """#ifdef AIRPORT_WCL
+              memcpy(p + 24, bss + 7, 8);           /* TSF from the firmware observation */
+          #endif
+              memcpy(p + 32, &interval, 2);""")
+          edit(scan, """void
+          Marvell8897::mwFeedBeacon(""",
+              """#ifdef AIRPORT_WCL
+          // Called on the WCL workloop. Never wait for a scan or send a firmware
+          // command here: the RX worker may be completing a WPA handshake.
+          bool
+          Marvell8897::wclCopyAssociatedBeacon(const UInt8 *bssid, UInt8 *frame,
+                                               UInt32 capacity, UInt32 &length,
+                                               bool &authorized)
+          {
+              length = 0;
+              authorized = false;
+              if (!bssid || !frame || capacity < 36)
+                  return false;
+              const UInt32 gate = mwChipTake(&fSoftc, MW_GATE_LINK, 0, "wcl-bss");
+              if (!gate)
+                  return false;
+              auto &ic = fSoftc.ic;
+              bool found = false;
+              const auto ni = ic.ic_bss;
+              if (wclRadioReady() && fSoftc.assocAid && !fSoftc.linkLostPending &&
+                  !fSoftc.sta.closing && !fSoftc.assocPending && ni &&
+                  ic.ic_state == IEEE80211_S_RUN && IEEE80211_ADDR_EQ(ni->ni_bssid, bssid)) {
+                  authorized = ni->ni_port_valid &&
+                      (!mwWpaActive() || (wpaState.installed && wpaState.keysThisAssoc &&
+                                          wpaState.keyResultPtk == 0 && wpaState.keyResultGtk == 0));
+                  const UInt64 now = mwAbsMs();
+                  for (UInt32 i = 0; i < fSoftc.ieCount && i < MW8897_IE_CACHE_SLOTS; ++i) {
+                      if (!IEEE80211_ADDR_EQ(fSoftc.ieBssid[i], bssid))
+                          continue;
+                      const UInt32 n = fSoftc.ieLen[i];
+                      const UInt64 seen = fSoftc.ieObservedMs[i];
+                      if (!seen || now < seen || now - seen > 120000 ||
+                          !n || n > MW8897_IE_CACHE_LEN || n > capacity - 36)
+                          break;
+                      // The MAC header is reconstructed exactly as mwFeedBeacon does.
+                      // Do not claim successive fresh live beacons or synthesize TSFs.
+                      bzero(frame, 36);
+                      frame[0] = 0x80;
+                      memset(frame + 4, 0xff, 6);
+                      memcpy(frame + 10, bssid, 6);
+                      memcpy(frame + 16, bssid, 6);
+                      memcpy(frame + 24, fSoftc.ieFixed[i], 12);
+                      memcpy(frame + 36, fSoftc.ieBuf[i], n);
+                      length = 36 + n;
+                      found = true;
+                      break;
+                  }
+              }
+              mwChipPut(&fSoftc, gate);
+              return found;
+          }
+          #endif
+          
+          void
+          Marvell8897::mwFeedBeacon(""")
+          # Reset authentication evidence on every association, including same BSSID.
+          # Preserve the existing crypto implementation, and diagnose the exact steps.
+          edit(wpa, """        wpaState.assocSeq++;
+                  wpaState.haveAnonce = false;
+                  wpaState.msg1Count  = 0;
+                  wpaState.msg3Count  = 0;
+                  return wpaState.enabled;""",
+              """        wpaState.assocSeq++;
+                  wpaState.haveAnonce = false;
+                  wpaState.msg1Count  = 0;
+                  wpaState.msg3Count  = 0;
+          #ifdef AIRPORT_WCL
+                  IEEE80211_ADDR_COPY(wpaState.sta, ic->ic_myaddr);
+                  wpaState.keysThisAssoc = false;
+                  wpaState.keyResultPtk = wpaState.keyResultGtk = 0xffff;
+          #endif
+                  return wpaState.enabled;""")
+          edit(wpa, "    wpaState.keysThisAssoc = false;   /* cleared for every new association */",
+              """    wpaState.keysThisAssoc = false;   /* cleared for every new association */
+          #ifdef AIRPORT_WCL
+              wpaState.keyResultPtk = wpaState.keyResultGtk = 0xffff;
+          #endif""")
+          edit(wpa, """        if (r != 0)
+                      return true;
+          
+                  memcpy(wpaState.lastMsg3Replay, e + 9, 8);""",
+              """#ifdef AIRPORT_WCL
+                  if (auto ctl = getController()) {
+                      ctl->setProperty("mw8897.wcl.msg3Verify", static_cast<UInt32>(r), 32);
+                      ctl->setProperty("mw8897.wcl.msg3GtkLength", gtkLen, 32);
+                  }
+          #endif
+                  if (r != 0)
+                      return true;
+          
+                  memcpy(wpaState.lastMsg3Replay, e + 9, 8);""")
+          edit(wpa, """        if (n4 > 0)
+                      MWLOG("wpa: msg4 (clear) send=%s",
+                            sendEapol(out, (UInt32)n4) ? "OK" : "FAILED");
+                  IOSleep(20);""",
+              """        const bool msg4Sent = n4 > 0 && sendEapol(out, (UInt32)n4);
+                  MWLOG("wpa: msg4 (clear) send=%s", msg4Sent ? "OK" : "FAILED");
+          #ifdef AIRPORT_WCL
+                  if (auto ctl = getController())
+                      ctl->setProperty("mw8897.wcl.msg4Sent", static_cast<UInt32>(msg4Sent), 32);
+                  if (!msg4Sent)
+                      return true;
+          #endif
+                  IOSleep(20);""")
+          edit(wpa, """        if (ptkOk)
+                      mwWpaSetPort(true);""",
+              """#ifdef AIRPORT_WCL
+                  if (auto ctl = getController()) {
+                      ctl->setProperty("mw8897.wcl.ptkInstalled", static_cast<UInt32>(ptkOk), 32);
+                      ctl->setProperty("mw8897.wcl.gtkInstalled", static_cast<UInt32>(gtkOk), 32);
+                  }
+                  if (ptkOk && gtkOk)
+          #else
+                  if (ptkOk)
+          #endif
+                      mwWpaSetPort(true);""")
+          # Use the existing join timer as a bounded, nonblocking poll; it operates on
+          # the WCL workloop and avoids cross-gate callbacks from the WPA RX worker.
+          edit(wh, "    static void wclJoinTimeout(OSObject *, IOTimerEventSource *);",
+              """    static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
+              void pollWCLFullMacJoin();
+              uint64_t wclJoinDeadlineNs = 0;""")
+          edit(wcl, "extern IOCommandGate *_fCommandGate;",
+              """extern IOCommandGate *_fCommandGate;
+          
+          static uint64_t wclJoinNowNs()
+          {
+              uint64_t now;
+              absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+              return now;
+          }""")
+          edit(wcl, """        joinTimer->setTimeoutMS(30000);
+                  return kIOReturnSuccess;""",
+              """        wclJoinDeadlineNs = wclJoinNowNs() + 30000000000ULL;
+                  joinTimer->setTimeoutMS(100);
+                  return kIOReturnSuccess;""")
+          edit(wcl, """    joinTimer->setTimeoutMS(30000);
+              instance->setProperty("mw8897.wcl.joinRequest", "queued");""",
+              """    wclJoinDeadlineNs = wclJoinNowNs() + 30000000000ULL;
+              instance->setProperty("mw8897.wcl.fullMacJoin", "waiting-association");
+              instance->setProperty("mw8897.wcl.portVerified", static_cast<UInt32>(0), 32);
+              instance->setProperty("mw8897.wcl.beaconSource", "none");
+              joinTimer->setTimeoutMS(100);
+              instance->setProperty("mw8897.wcl.joinRequest", "queued");""")
+          edit(wcl, """void AirportMarvellSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventSource *)
+          {
+              auto self = OSDynamicCast(AirportMarvellSkywalkInterface, owner);
+              if (self && !self->wclStopping) {
+                  self->finishWCLJoin(1, 1004, kIOReturnTimeout);
+                  self->leaveWCLNetwork();
+              }
+          }""",
+              """void AirportMarvellSkywalkInterface::pollWCLFullMacJoin()
+          {
+              if (wclStopping || !joinPending || joinDeferred)
+                  return;
+              auto radio = instance->marvell();
+              auto ic = fHalService->get80211Controller();
+              if (!radio || !ic || !ic->ic_bss)
+                  return;
+          
+              uint8_t frame[0x800];
+              UInt32 length = 0;
+              bool authorized = false;
+              if (!radio->wclCopyAssociatedBeacon(joinBSSID, frame, sizeof(frame), length, authorized)) {
+                  // No matching firmware observation yet (or the chip gate is busy).
+                  // Continue polling, never fabricate association or authorization.
+                  return;
+              }
+              if (length < 36 || length > sizeof(frame) ||
+                  ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss ||
+                  !IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, joinBSSID))
+                  return;
+          
+              if (!assocNotified) {
+                  // Cache the actual scan observation before exposing association, so
+                  // WCL's immediate BSS_INFO/BEACON_INFO reads have real data.
+                  assocNotified = true;
+                  publishWCLBeacon(ic->ic_bss, frame + 36, length - 36);
+                  if (!wclBssValid) {
+                      assocNotified = false;
+                      instance->setProperty("mw8897.wcl.fullMacJoin", "invalid-bss");
+                      return;
+                  }
+                  bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
+                  memcpy(wclBeaconInfo, &length, sizeof(length));
+                  memcpy(wclBeaconInfo + 4, frame, length);
+                  wclAssociatedBeacons = 1;
+                  instance->setProperty("mw8897.wcl.beaconSource", "firmware-scan-observation");
+                  AirportWCL::AssociationEvent association = {};
+                  memcpy(association.bssid, joinBSSID, 6);
+                  association.driverStatus = kIOReturnSuccess;
+                  instance->postMessage(this, AirportWCL::AssocComplete, &association, sizeof(association), true);
+              }
+              if (!firstBeaconNotified && wclBssValid) {
+                  // FullMAC firmware owns beacon tracking and link loss. Notify WCL of
+                  // the observed BSS once, without claiming periodic raw beacon RX.
+                  firstBeaconNotified = true;
+                  AirportWCL::LinkStatusEvent link = {};
+                  memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
+                  link.up = 1;
+                  link.reason = 255;
+                  wclLinkIndicated = true;
+                  instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
+                  AirportWCL::FirstBeaconEvent event = {};
+                  memcpy(event.peer.bssid, joinBSSID, 6);
+                  instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
+                  instance->setProperty("mw8897.wcl.fullMacJoin", "waiting-keys");
+              }
+              // LINK_STATE_UP alone is only association, not WPA authorization.
+              // Gate ConnectComplete on the HAL's current controlled port and keys.
+              portAuthorized = authorized;
+              if (authorized && firstBeaconNotified && joinPending) {
+                  instance->setProperty("mw8897.wcl.portVerified", static_cast<UInt32>(1), 32);
+                  instance->setProperty("mw8897.wcl.fullMacJoin", "authorized");
+                  finishWCLJoin(0, 0, kIOReturnSuccess);
+                  updateWCLLinkQuality(true);
+              }
+          }
+          
+          void AirportMarvellSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventSource *)
+          {
+              auto self = OSDynamicCast(AirportMarvellSkywalkInterface, owner);
+              if (!self || self->wclStopping || !self->joinPending)
+                  return;
+              self->pollWCLFullMacJoin();
+              if (!self->joinPending)
+                  return;
+              if (wclJoinNowNs() >= self->wclJoinDeadlineNs) {
+                  self->instance->setProperty("mw8897.wcl.fullMacJoin", "timeout");
+                  self->finishWCLJoin(1, 1004, kIOReturnTimeout);
+                  self->leaveWCLNetwork();
+              } else {
+                  self->joinTimer->setTimeoutMS(100);
+              }
+          }""")
+          edit(wcl, """    portAuthorized = up;
+              if (!up && wclLinkIndicated) {""",
+              """    if (!up)
+                  portAuthorized = false;
+              if (!up && wclLinkIndicated) {""")
+          edit(wcl, """    if (up && joinPending && firstBeaconNotified)
+                  finishWCLJoin(0, 0, kIOReturnSuccess);
+              updateWCLLinkQuality(true);""",
+              """    // The join timer observes actual authorization; association link-up
+              // is not evidence of a successful WPA handshake.
+              if (up && joinPending)
+                  joinTimer->setTimeoutMS(50);
+              updateWCLLinkQuality(true);""")
+          edit(wcl, """            if (joinPending && !assocNotified) {
+                          AirportWCL::AssociationEvent event = {};
+                          event.status = ic->ic_assoc_status;
+                          memcpy(event.bssid, joinBSSID, 6);
+                          event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
+                          assocNotified = !event.status;
+                          instance->postMessage(this, AirportWCL::AssocComplete, &event, sizeof(event), true);
+                          if (event.status)
+                              finishWCLJoin(event.status, 0, kIOReturnError);
+                      }""",
+              """            if (joinPending && !assocNotified) {
+                          if (ic->ic_assoc_status) {
+                              AirportWCL::AssociationEvent event = {};
+                              event.status = ic->ic_assoc_status;
+                              memcpy(event.bssid, joinBSSID, 6);
+                              event.driverStatus = kIOReturnError;
+                              instance->postMessage(this, AirportWCL::AssocComplete, &event, sizeof(event), true);
+                              finishWCLJoin(event.status, 0, kIOReturnError);
+                          } else {
+                              // FullMAC's callback arrives on a HAL thread. The join
+                              // timer emits association once BSS metadata is ready.
+                              joinTimer->setTimeoutMS(0);
+                          }
+                      }""")
+          edit(wcl, """IOReturn AirportMarvellSkywalkInterface::leaveWCLNetwork()
+          {
+              ieee80211com *ic""",
+              """IOReturn AirportMarvellSkywalkInterface::leaveWCLNetwork()
+          {
+              instance->setProperty("mw8897.wcl.leaveRequested", static_cast<UInt32>(joinPending), 32);
+              ieee80211com *ic""")
+          # V6: correct RSN group-key slot and cancel the old WCL profile on leave.
+          # Keep the V5 association/authorization proof intact.
+          from pathlib import Path
+          root = Path("kext/Marvell8897AirportNative")
+          hal = root / "hal_mw8897"
+          wcl = root / "overlay/AirportMarvell/WCL/WCL.cpp"
+          wpa = hal / "wpa/WpaNative.cpp"
+          supp = hal / "wpa/WpaSupp.cpp"
+          hdr = hal / "wpa/Wpa.hpp"
+
+          def edit(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:100]!r}")
+              path.write_text(source.replace(old, new, 1))
+
+          edit(hdr, "uint8_t *gtk, uint32_t *gtkLen);",
+              "uint8_t *gtk, uint32_t *gtkLen, uint8_t *gtkIdx = nullptr);")
+          edit(supp, "uint8_t *gtk, uint32_t *gtkLen)\n{",
+              "uint8_t *gtk, uint32_t *gtkLen, uint8_t *gtkIdx)\n{")
+          edit(supp, """    if (!eapolKeyValid(msg3, msg3Len))
+                  return -1;
+              uint16_t keyInfo""",
+              """    if (!eapolKeyValid(msg3, msg3Len) || msg3Len > 512)
+                  return -1;
+              uint16_t keyInfo""")
+          edit(supp, """    *gtkLen = 0;
+              uint16_t kdLen = get16(msg3""",
+              """    *gtkLen = 0;
+              if (gtkIdx) *gtkIdx = 0;
+              uint16_t kdLen = get16(msg3""")
+          edit(supp, """                if (gl > 32) gl = 32;
+                          for (uint32_t i = 0; i < gl; i++) gtk[i] = p[6 + i];
+                          *gtkLen = gl;
+                          return 0;""",
+              """                // RSN GTK KDE: OUI/type, KeyID/Tx byte, reserved byte, GTK.
+                          // The EAPOL pairwise Key Information index is reserved.
+                          if (gl != 16) return -7; // this HAL installs CCMP-128 only
+                          for (uint32_t i = 0; i < gl; i++) gtk[i] = p[6 + i];
+                          if (gtkIdx) *gtkIdx = p[4] & 3;
+                          *gtkLen = gl;
+                          return 0;""")
+          edit(wpa, """        UInt32 gtkLen = 0;
+                  const int r = wpaVerifyMsg3(e, elen, wpaState.ptk, gtk, &gtkLen);""",
+              """        UInt32 gtkLen = 0;
+                  UInt8 gtkIdx = 0;
+                  const int r = wpaVerifyMsg3(e, elen, wpaState.ptk, gtk, &gtkLen, &gtkIdx);""")
+          edit(wpa, """            ctl->setProperty("mw8897.wcl.msg3GtkLength", gtkLen, 32);""",
+              """            ctl->setProperty("mw8897.wcl.msg3GtkLength", gtkLen, 32);
+                      ctl->setProperty("mw8897.wcl.msg3GtkIndex",
+                                       static_cast<UInt32>(r == 0 && gtkLen ? gtkIdx : 0xff), 32);""")
+          edit(wpa, """        const UInt8 gtkIdx = (UInt8)((ki >> 4) & 0x3);
+                  if (gtkLen > 0)
+                      gtkOk = hwInstallKey((UInt16)(WPA_KEYINFO_ENABLED |
+                                                    WPA_KEYINFO_MCAST),
+                                           (UInt16)(gtkLen > 32 ? 32 : gtkLen), gtk,
+                                           gtkIdx);""",
+              """        if (gtkLen > 0)
+                      gtkOk = hwInstallKey((UInt16)(WPA_KEYINFO_ENABLED |
+                                                    WPA_KEYINFO_MCAST),
+                                           (UInt16)gtkLen, gtk, gtkIdx, e + 65);""")
+          edit(wpa, """     * The GTK index comes from msg3's key_info bits 4..5; the AP encrypts
+               * broadcast/multicast with exactly that index. Installing it at 0 made the
+               * AP unable to decrypt our broadcast ARP - measured 22:34: the AP kept
+               * ARPing for the client address although we answered every request, so it never
+               * learned our MAC and could not deliver any unicast reply either.""",
+              """     * The GTK index comes from the authenticated RSN GTK KDE.
+               * Receive-only broadcast/multicast traffic uses the AP's indicated
+               * key slot and receive packet number, not the pairwise key_info bits.""")
+          edit(wpa, "group at broadcast/gtkIdx (msg3 key_info bits 4..5).",
+              "group at broadcast/gtkIdx (authenticated GTK KDE index).")
+
+          # Explicit WCL profiles use a new generation; old scans/associations must not
+          # restore a departed profile. Reuse the existing epoch-based retire worker.
+          edit(hal / "Marvell8897.hpp",
+              """    IOReturn wclSetMacAddress(const UInt8 *address);""",
+              """    IOReturn wclSetMacAddress(const UInt8 *address);
+              void wclBeginProfile(bool enterprise);""")
+          edit(hal / "Marvell8897.cpp",
+              """int
+          Marvell8897::mwNewState(""",
+              """#ifdef AIRPORT_WCL
+          void Marvell8897::wclBeginProfile(bool enterprise)
+          {
+              mwRequestEnterprise(enterprise);
+              // A user-requested profile is not the previous declined scan.
+              fSoftc.joinDeclinedAt = 0;
+              fSoftc.noAssocRetries = 0;
+              fSoftc.noAssocSinceMs = 0;
+              fSoftc.assocFailCount = 0;
+              if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.profileGeneration",
+                                          __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE), 32);
+          }
+          #endif
+
+          int
+          Marvell8897::mwNewState(""")
+          edit(hal / "join.cpp", """    const UInt32 joinGen = fSoftc.joinGen;
+              UInt8  wantSsid""",
+              """    const UInt32 joinGen = fSoftc.joinGen;
+          #ifdef AIRPORT_WCL
+              const UInt32 profileGen = __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE);
+          #endif
+              UInt8  wantSsid""")
+          edit(hal / "join.cpp", """    if (fSoftc.joinGen != joinGen) {
+                  MWLOG("join-thread: superseded by a newer request, rescanning");
+                  hwStartJoinThread();
+                  return;
+              }""",
+              """#ifdef AIRPORT_WCL
+              if (!ic->ic_wcl_join_requested) {
+                  mwTrace("wcl join cancelled");
+                  return;
+              }
+              if (profileGen != __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE)) {
+                  mwTrace("wcl join superseded");
+                  hwStartJoinThread();
+                  return;
+              }
+          #endif
+              if (fSoftc.joinGen != joinGen) {
+                  MWLOG("join-thread: superseded by a newer request, rescanning");
+                  hwStartJoinThread();
+                  return;
+              }""")
+          edit(hal / "join.cpp",
+              """    if (wantLen != 0 &&
+                  (ic->ic_des_esslen != wantLen ||
+                   memcmp(ic->ic_des_essid, wantSsid, wantLen) != 0)) {
+                  memcpy(ic->ic_des_essid, wantSsid, wantLen);
+                  ic->ic_des_esslen = (u_int)wantLen;
+              }""",
+              """#ifdef AIRPORT_WCL
+              // Never resurrect a WCL profile after a leave or a replacement request.
+              if (!ic->ic_wcl_join_requested ||
+                  profileGen != __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE)) {
+                  mwTrace("wcl join changed");
+                  return;
+              }
+          #endif
+              if (wantLen != 0 &&
+                  (ic->ic_des_esslen != wantLen ||
+                   memcmp(ic->ic_des_essid, wantSsid, wantLen) != 0)) {
+                  memcpy(ic->ic_des_essid, wantSsid, wantLen);
+                  ic->ic_des_esslen = (u_int)wantLen;
+              }""")
+          edit(hal / "join.cpp", """    const UInt8 chan = (UInt8)ieee80211_chan2ieee(ic, ni->ni_chan);""",
+              """    const UInt8 chan = (UInt8)ieee80211_chan2ieee(ic, ni->ni_chan);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.assocChannel", static_cast<UInt32>(chan), 32);
+          #endif""")
+          edit(wcl, """    instance->setProperty("mw8897.wcl.joinRequest", "decoding");""",
+              """    instance->setProperty("mw8897.wcl.joinRequest", "decoding");
+              if (!joinPending) {
+                  instance->setProperty("mw8897.wcl.joinCompletion", "pending");
+                  instance->setProperty("mw8897.wcl.joinStatus", static_cast<UInt32>(0xffff), 32);
+                  instance->setProperty("mw8897.wcl.portVerified", static_cast<UInt32>(0), 32);
+                  instance->setProperty("mw8897.wcl.msg3GtkIndex", static_cast<UInt32>(0xff), 32);
+                  instance->setProperty("mw8897.wcl.msg3Verify", static_cast<UInt32>(0xffffffff), 32);
+                  instance->setProperty("mw8897.wcl.msg4Sent", static_cast<UInt32>(0), 32);
+                  instance->setProperty("mw8897.wcl.ptkInstalled", static_cast<UInt32>(0), 32);
+                  instance->setProperty("mw8897.wcl.gtkInstalled", static_cast<UInt32>(0), 32);
+              }""")
+          edit(wcl, """    ic->ic_des_esslen = join.ssidLength;
+              memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));""",
+              """    ic->ic_wcl_join_requested = false;
+              radio->wclBeginProfile(enterprise);
+              ic->ic_des_esslen = join.ssidLength;
+              memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));""")
+          edit(wcl, """    instance->setProperty("mw8897.wcl.leaveRequested", static_cast<UInt32>(joinPending), 32);""",
+              """    instance->setProperty("mw8897.wcl.leaveRequested", static_cast<UInt32>(1), 32);
+              instance->setProperty("mw8897.wcl.leaveWhileJoining", static_cast<UInt32>(joinPending), 32);
+              instance->setProperty("mw8897.wcl.fullMacJoin", "leaving");
+              instance->setProperty("mw8897.wcl.portVerified", static_cast<UInt32>(0), 32);""")
+          edit(wcl, """    if (ic->ic_state > IEEE80211_S_SCAN)
+                  ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+              ieee80211_disable_rsn(ic);""",
+              """    // Clear the desired profile before triggering S_SCAN; otherwise
+              // mwNewState schedules a join back to the network we just left.
+              ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
+              ic->ic_des_esslen = 0;
+              bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+              bzero(ic->ic_des_bssid, sizeof(ic->ic_des_bssid));
+              if (auto radio = instance->marvell())
+                  radio->mwCancelAssociation();
+              if (ic->ic_state > IEEE80211_S_SCAN)
+                  ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+              ieee80211_disable_rsn(ic);""")
+          edit(wcl, """    ic->ic_wcl_enterprise = false;
+              ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
+              ic->ic_des_esslen = 0;
+              bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+              return kIOReturnSuccess;""",
+              """    ic->ic_wcl_enterprise = false;
+              instance->setProperty("mw8897.wcl.fullMacJoin", "left");
+              return kIOReturnSuccess;""")
+          edit(wcl, """    if (arg1 || quality != self->wclReportedLinkQuality ||""",
+              """    self->instance->setProperty("mw8897.wcl.bsdFlags",
+                                          static_cast<UInt32>(ifnet_flags(interface)), 32);
+              self->instance->setProperty("mw8897.wcl.linkQuality",
+                                          static_cast<UInt32>(quality), 32);
+              self->instance->setProperty("mw8897.wcl.linkState",
+                                          static_cast<UInt32>(self->linkState()), 32);
+              if (arg1 || quality != self->wclReportedLinkQuality ||""")
+
+          edit(hal / "join.cpp",
+              """    if (fSoftc.assocAid || !mwWpaPrepare()) {
+                  mwTrace("assoc: security selection failed or old association live");
+                  return false;
+              }
+
+              const UInt8 chan = (UInt8)ieee80211_chan2ieee(ic, ni->ni_chan);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.assocChannel", static_cast<UInt32>(chan), 32);
+          #endif""",
+              """    const UInt8 chan = (UInt8)ieee80211_chan2ieee(ic, ni->ni_chan);
+          #ifdef AIRPORT_WCL
+              if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.assocChannel", static_cast<UInt32>(chan), 32);
+          #endif
+              if (fSoftc.assocAid || !mwWpaPrepare()) {
+                  mwTrace("assoc: security selection failed or old association live");
+                  return false;
+              }""")
+
+          header = hal / "Marvell8897.hpp"
+          scanfile = hal / "scan.cpp"
+          joinfile = hal / "join.cpp"
+          edit(header, "#define MW8897_IE_CACHE_SLOTS 32", "#define MW8897_IE_CACHE_SLOTS 128")
+          edit(header, """    UInt8               scanSeen[16][6];
+              UInt32              scanSeenCount;
+
+          #define MW8897_SCAN_SSID_SLOTS 16""",
+              """    UInt8               scanSeen[128][6];
+              UInt8               scanSeenChannel[128];
+              UInt32              scanSeenCount;
+              UInt32              scanSeen24;
+              UInt32              scanSeen5;
+              bool                scanSeenOverflow;
+
+          #define MW8897_SCAN_SSID_SLOTS 128""")
+          edit(scanfile, "    fSoftc.scanSeenCount = fSoftc.scanSsidPendCount = 0;",
+              """    fSoftc.scanSeenCount = fSoftc.scanSsidPendCount = 0;
+              fSoftc.scanSeen24 = fSoftc.scanSeen5 = 0;
+              fSoftc.scanSeenOverflow = false;""")
+          # Compute the observed primary channel once, before tracking/cache insertion.
+          channel_parse = """    UInt8 dsChan = 0, htChan = 0;
+              {
+                  const UInt8 *q = bss + 19;
+                  UInt32 left = ielen;
+                  while (left >= 2) {
+                      const UInt8 id = q[0], l = q[1];
+                      if ((UInt32)l + 2 > left)
+                          break;
+                      if (id == 3 && l >= 1) {
+                          dsChan = q[2];
+                      } else if (id == 61 && l >= 1) {
+                          htChan = q[2];          /* HT Operation: primary channel */
+                      }
+                      q += 2 + l;
+                      left -= 2 + l;
+                  }
+              }
+              const UInt8 useChan = dsChan ? dsChan : (htChan ? htChan : chan);
+          """
+          edit(scanfile, channel_parse + "    rxi.rxi_chan = useChan;", "    rxi.rxi_chan = useChan;")
+          edit(scanfile, """    /* Remember it: mwPruneScanNodes() frees every node this list lacks. */
+              if (fSoftc.scanSeenCount < sizeof(fSoftc.scanSeen) / sizeof(fSoftc.scanSeen[0])) {
+                  IEEE80211_ADDR_COPY(fSoftc.scanSeen[fSoftc.scanSeenCount], bss);
+                  fSoftc.scanSeenCount++;
+              }""",
+              channel_parse.replace("UInt32 left = ielen;", "UInt32 left = len - 19;") + """
+              // A BSSID may appear in more than one scan chunk. Count it once so
+              // duplicate 2.4 GHz reports cannot exhaust the table before 5 GHz.
+              bool known = false;
+              for (UInt32 i = 0; i < fSoftc.scanSeenCount; ++i) {
+                  if (IEEE80211_ADDR_EQ(fSoftc.scanSeen[i], bss)) {
+                      known = true;
+                      break;
+                  }
+              }
+              if (!known) {
+                  if (fSoftc.scanSeenCount < sizeof(fSoftc.scanSeen) / sizeof(fSoftc.scanSeen[0])) {
+                      IEEE80211_ADDR_COPY(fSoftc.scanSeen[fSoftc.scanSeenCount], bss);
+                      fSoftc.scanSeenChannel[fSoftc.scanSeenCount] = useChan;
+                      ++fSoftc.scanSeenCount;
+                      if (useChan > 14) ++fSoftc.scanSeen5;
+                      else if (useChan) ++fSoftc.scanSeen24;
+                  } else {
+                      fSoftc.scanSeenOverflow = true;
+                  }
+              }""")
+          edit(scanfile, """        if (ssidIe != NULL && sl <= IEEE80211_NWID_LEN) {
+                      memcpy(fSoftc.scanSsidPend[fSoftc.scanSsidPendCount], ssidIe + 2, sl);
+                      fSoftc.scanSsidPendLen[fSoftc.scanSsidPendCount] = (UInt8)sl;
+                      fSoftc.scanSsidPendCount++;
+                  }""",
+              """        if (ssidIe != NULL && sl && sl <= IEEE80211_NWID_LEN) {
+                      bool duplicate = false;
+                      for (UInt32 i = 0; i < fSoftc.scanSsidPendCount; ++i) {
+                          if (fSoftc.scanSsidPendLen[i] == sl &&
+                              memcmp(fSoftc.scanSsidPend[i], ssidIe + 2, sl) == 0) {
+                              duplicate = true;
+                              break;
+                          }
+                      }
+                      if (!duplicate) {
+                          memcpy(fSoftc.scanSsidPend[fSoftc.scanSsidPendCount], ssidIe + 2, sl);
+                          fSoftc.scanSsidPendLen[fSoftc.scanSsidPendCount] = (UInt8)sl;
+                          ++fSoftc.scanSsidPendCount;
+                      }
+                  }""")
+          edit(scanfile, """    if (count > 0) {
+                  mwPruneScanNodes();
+              } else {
+                  MWLOG("scan: empty result, keeping the cached AP list (no pruning)");
+              }""",
+              """    // Never interpret an incomplete tracking table as proof that an AP
+              // disappeared. The full sweep can have more BSSIDs than the table holds.
+              if (count > 0 && !fSoftc.scanSeenOverflow) {
+                  mwPruneScanNodes();
+              } else {
+                  MWLOG("scan: empty or overflowed result, keeping cached APs (no pruning)");
+              }
+          #ifdef AIRPORT_WCL
+              if (fSoftc.dev) {
+                  fSoftc.dev->setProperty("mw8897.scan.seen24", fSoftc.scanSeen24, 32);
+                  fSoftc.dev->setProperty("mw8897.scan.seen5", fSoftc.scanSeen5, 32);
+                  fSoftc.dev->setProperty("mw8897.scan.overflow", static_cast<UInt32>(fSoftc.scanSeenOverflow), 32);
+              }
+          #endif""")
+          # Match the actual chosen BSSID as well as SSID before using fast join.
+          # Read the mutable cache only while holding the existing nonblocking chip gate.
+          edit(joinfile, """    if (fSoftc.fastJoin && fSoftc.lastScanMs != 0 && wantLen > 0) {
+                  const UInt64 now = mwAbsMs();
+                  if (now >= fSoftc.lastScanMs &&
+                      (now - fSoftc.lastScanMs) <= MW8897_JOIN_SCAN_MAX_AGE_MS) {
+                      for (UInt32 i = 0; i < fSoftc.scanSsidCount; i++) {
+                          if (fSoftc.scanSsidLen[i] == wantLen &&
+                              memcmp(fSoftc.scanSsid[i], wantSsid, wantLen) == 0) {
+                              reuseScan = true;
+                              break;
+                          }
+                      }
+                  }
+              }""",
+              """    UInt8 wantBssid[6] = {};
+              const bool specificBssid = (ic->ic_flags & IEEE80211_F_DESBSSID) != 0;
+              if (specificBssid)
+                  memcpy(wantBssid, ic->ic_des_bssid, sizeof(wantBssid));
+              const UInt32 cacheGate = mwChipTake(&fSoftc, MW_GATE_JOIN, 0, "join-cache");
+              if (cacheGate) {
+                  if (fSoftc.fastJoin && fSoftc.lastScanMs != 0 && wantLen > 0 && !fSoftc.scanSeenOverflow) {
+                      const UInt64 now = mwAbsMs();
+                      if (now >= fSoftc.lastScanMs &&
+                          (now - fSoftc.lastScanMs) <= MW8897_JOIN_SCAN_MAX_AGE_MS) {
+                          for (UInt32 i = 0; i < fSoftc.scanSsidCount; i++) {
+                              if (fSoftc.scanSsidLen[i] == wantLen &&
+                                  memcmp(fSoftc.scanSsid[i], wantSsid, wantLen) == 0) {
+                                  reuseScan = true;
+                                  break;
+                              }
+                          }
+                          if (reuseScan && specificBssid) {
+                              reuseScan = false;
+                              for (UInt32 i = 0; i < fSoftc.scanSeenCount; ++i) {
+                                  if (IEEE80211_ADDR_EQ(fSoftc.scanSeen[i], wantBssid)) {
+                                      reuseScan = true;
+                                      break;
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  mwChipPut(&fSoftc, cacheGate);
+              }
+          #ifdef AIRPORT_WCL
+              if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.fastJoin", static_cast<UInt32>(reuseScan), 32);
+          #endif""")
+          # Before the existing selection logic, record the actual candidate presence.
+          # Do not force an association or bypass net80211's security checks.
+          edit(joinfile, """    MWLOG("join-thread: calling ieee80211_end_scan()");
+              ieee80211_end_scan(&ic->ic_ac.ac_if);""",
+              """#ifdef AIRPORT_WCL
+              if (fSoftc.dev && specificBssid) {
+                  bool targetSeen = false;
+                  UInt32 targetChannel = 0;
+                  for (UInt32 i = 0; i < fSoftc.scanSeenCount; ++i) {
+                      if (IEEE80211_ADDR_EQ(fSoftc.scanSeen[i], wantBssid)) {
+                          targetSeen = true;
+                          targetChannel = fSoftc.scanSeenChannel[i];
+                          break;
+                      }
+                  }
+                  const bool targetNode = ieee80211_find_node(ic, wantBssid) != nullptr;
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetSeen", static_cast<UInt32>(targetSeen), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetNode", static_cast<UInt32>(targetNode), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetChannel", targetChannel, 32);
+              }
+          #endif
+              MWLOG("join-thread: calling ieee80211_end_scan()");
+              ieee80211_end_scan(&ic->ic_ac.ac_if);""")
+          edit(hal / "Marvell8897.cpp", """    if (fSoftc.dev)
+                  fSoftc.dev->setProperty("mw8897.wcl.profileGeneration",
+                                          __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE), 32);""",
+              """    if (fSoftc.dev) {
+                  fSoftc.dev->setProperty("mw8897.wcl.profileGeneration",
+                                          __atomic_load_n(&fSoftc.joinGeneration, __ATOMIC_ACQUIRE), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.assocChannel", static_cast<UInt32>(0), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetChannel", static_cast<UInt32>(0), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetSeen", static_cast<UInt32>(0), 32);
+                  fSoftc.dev->setProperty("mw8897.wcl.joinTargetNode", static_cast<UInt32>(0), 32);
+              }""")
+          # Expose why a UI scan request is rejected instead of losing that information.
+          edit(wcl, """    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN))
+                  return kIOReturnBusy;
+              if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+                  return kIOReturnBusy;""",
+              """    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+                  instance->setProperty("mw8897.wcl.scanRequest",
+                                        scanPending ? "scan-busy" : joinPending ? "join-busy" : "background-busy");
+                  return kIOReturnBusy;
+              }
+              if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "association-busy");
+                  return kIOReturnBusy;
+              }""")
+          edit(wcl, """    if (ic->ic_state == IEEE80211_S_RUN) {
+                  ieee80211_begin_cache_bgscan(&ic->ic_if);
+                  if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {""",
+              """    if (ic->ic_state == IEEE80211_S_RUN) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "background-queued");
+                  ieee80211_begin_cache_bgscan(&ic->ic_if);
+                  if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
+                      instance->setProperty("mw8897.wcl.scanRequest", "background-refused");""")
+
+          # V8 follow-up, applied after all V7 changes.
+          from pathlib import Path
+          root = Path('kext/Marvell8897AirportNative')
+          if not root.is_dir():
+              raise RuntimeError('Run inside AirportMarvell source')
+          wcl = root / 'overlay/AirportMarvell/WCL/WCL.cpp'
+          sky = root / 'overlay/AirportMarvell/AirportMarvellSkywalkInterface.cpp'
+          header = root / 'overlay/AirportMarvell/AirportMarvellSkywalkInterface.hpp'
+          hal = root / 'hal_mw8897/Marvell8897.hpp'
+
+          def edit(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f'Expected exactly one V8 patch anchor in {path}: {old[:100]!r}')
+              path.write_text(source.replace(old, new, 1))
+
+          # Do not confuse an abandoned target from a previous join with an active join.
+          # The HAL treats a nonempty ic_des_esslen in S_SCAN as a join, not a refresh.
+          edit(hal, '    bool wclRadioReady() const {', '''    bool wclScanMayDiscardTarget() const {
+                  return !fSoftc.assocAid && !fSoftc.joinPending && !fSoftc.assocPending;
+              }
+              bool wclRadioReady() const {''')
+          edit(header, '''    bool scanPending;
+              bool scanCompleted;
+              bool scanSkipCompletion;''', '''    bool scanPending = false;
+              bool scanCompleted = false;
+              bool scanSkipCompletion = false;
+              bool legacyScanPending = false;
+              UInt32 wclScanGeneration = 0;
+              UInt32 wclScanPosts = 0;''')
+          edit(wcl, '    scanPending = joinPending = false;', '''    scanPending = joinPending = false;
+              legacyScanPending = false;
+              scanCompleted = false;''')
+          edit(wcl, '''    if (!AirportWCL::decodeScan(request, 0x1550, scan))
+                  return kIOReturnBadArgument;''', '''    if (!AirportWCL::decodeScan(request, 0x1550, scan)) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "decode-rejected");
+                  return kIOReturnBadArgument;
+              }''')
+          edit(wcl, '''    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+                  instance->setProperty("mw8897.wcl.scanRequest",
+                                        scanPending ? "scan-busy" : joinPending ? "join-busy" : "background-busy");
+                  return kIOReturnBusy;
+              }
+              if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "association-busy");
+                  return kIOReturnBusy;
+              }''', '''    if (scanPending || legacyScanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+                  instance->setProperty("mw8897.wcl.scanRequest",
+                                        scanPending ? "scan-busy" : legacyScanPending ? "legacy-scan-busy" :
+                                        joinPending ? "join-busy" : "background-busy");
+                  return kIOReturnBusy;
+              }
+              const bool idleDisconnected = !portAuthorized && !joinDeferred &&
+                  ic->ic_state <= IEEE80211_S_SCAN && radio->wclScanMayDiscardTarget();
+              instance->setProperty("mw8897.wcl.staleScanTarget", static_cast<UInt32>(
+                  idleDisconnected ? ic->ic_des_esslen : 0), 32);
+              if (idleDisconnected && ic->ic_des_esslen) {
+                  // The OS owns auto-join and will issue a new association request if needed.
+                  // Never clear a desired profile while hardware is associating or connected.
+                  ic->ic_wcl_join_requested = false;
+                  ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
+                  ic->ic_des_esslen = 0;
+                  bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+                  bzero(ic->ic_des_bssid, sizeof(ic->ic_des_bssid));
+                  explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+              }
+              if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
+                  instance->setProperty("mw8897.wcl.scanRequest", "association-busy");
+                  return kIOReturnBusy;
+              }''')
+          edit(wcl, '''        if (!usable)
+                      return kIOReturnUnsupported;''', '''        if (!usable) {
+                      instance->setProperty("mw8897.wcl.scanRequest", "no-usable-channel");
+                      return kIOReturnUnsupported;
+                  }''')
+          edit(wcl, '''    scanPending = true;
+              scanCompleted = false;''', '''    if (!scanSource)
+                  return kIOReturnNotReady;
+              ++wclScanGeneration;
+              __atomic_store_n(&wclScanPosts, 0u, __ATOMIC_RELAXED);
+              instance->setProperty("mw8897.wcl.scanGeneration", wclScanGeneration, 32);
+              instance->setProperty("mw8897.wcl.scanPosts", static_cast<UInt32>(0), 32);
+              instance->setProperty("mw8897.wcl.scanDoneEvent", static_cast<UInt32>(0), 32);
+              instance->setProperty("mw8897.wcl.scanCompletion", "pending");
+              instance->setProperty("mw8897.wcl.scanCompletionCode", static_cast<UInt32>(kIOReturnNotReady), 32);
+              scanPending = true;
+              scanCompleted = false;''')
+          edit(wcl, '    scanSource->setTimeoutMS(20000);', '''    // A disconnected full sweep normally needs about 3 seconds. Report a real
+              // timeout before CoreWLAN's 10-second request expires, so it can retry.
+              // Keep the existing connected background-scan budget unchanged.
+              scanSource->setTimeoutMS(ic->ic_state == IEEE80211_S_RUN ? 20000 : 8000);''')
+          edit(wcl, '''            scanSource->cancelTimeout();
+                      return kIOReturnBusy;''', '''            scanSource->cancelTimeout();
+                      instance->setProperty("mw8897.wcl.scanCompletion", "not-queued");
+                      instance->setProperty("mw8897.wcl.scanCompletionCode", static_cast<UInt32>(kIOReturnBusy), 32);
+                      return kIOReturnBusy;''')
+          edit(wcl, '''            scanSource->cancelTimeout();
+                      return kIOReturnError;''', '''            scanSource->cancelTimeout();
+                      instance->setProperty("mw8897.wcl.scanCompletion", "not-queued");
+                      instance->setProperty("mw8897.wcl.scanCompletionCode", static_cast<UInt32>(kIOReturnError), 32);
+                      return kIOReturnError;''')
+          edit(wcl, '''    instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" : "error");''', '''    instance->setProperty("mw8897.wcl.scanPosts", __atomic_load_n(&wclScanPosts, __ATOMIC_RELAXED), 32);
+              instance->setProperty("mw8897.wcl.scanFinishedGeneration", wclScanGeneration, 32);
+              instance->setProperty("mw8897.wcl.scanCompletion", status == kIOReturnSuccess ? "success" :
+                                    status == kIOReturnTimeout ? "timeout" : "error");''')
+          edit(wcl, '''    if (!wclStopping)
+                  finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);''', '''    if (wclStopping)
+                  return;
+              if (legacyScanPending) {
+                  legacyScanPending = false;
+                  UInt32 msg = 0;
+                  instance->setProperty("mw8897.wcl.legacyScan", "cache-notified");
+                  // A legacy scan requested the legacy cached-result notification, not a
+                  // native WCL ScanDone for a request which was never accepted.
+                  postMessage(APPLE80211_M_SCAN_DONE, &msg, sizeof(msg), false);
+                  return;
+              }
+              finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);''')
+          edit(wcl, '''    instance->postMessage(this, AirportWCL::ScanResult, metadata, messageSize, true);
+              IOFree(metadata, size);''', '''    instance->postMessage(this, AirportWCL::ScanResult, metadata, messageSize, true);
+              if (scanPending)
+                  __atomic_add_fetch(&wclScanPosts, 1u, __ATOMIC_RELAXED);
+              IOFree(metadata, size);''')
+          edit(wcl, '''                    scanCompleted = true;
+                              scanSource->setTimeoutMS(0);''', '''                    scanCompleted = true;
+                              instance->setProperty("mw8897.wcl.scanDoneEvent", static_cast<UInt32>(1), 32);
+                              scanSource->setTimeoutMS(1);''')
+          # Legacy requests were sharing the native timer and could never get their own
+          # notification in the WCL build. Keep the original cache/background behavior,
+          # but do not let it replace the timer of an active native scan.
+          edit(sky, '''    if (fScanResultWrapping)
+                  return 22;
+              if (ic->ic_state <= IEEE80211_S_INIT)
+                  return 22;
+              if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST''', '''#ifdef AIRPORT_WCL
+              instance->setProperty("mw8897.wcl.legacyScan", "entered");
+              if (scanPending || legacyScanPending || joinPending) {
+                  instance->setProperty("mw8897.wcl.legacyScan", "busy");
+                  return kIOReturnBusy;
+              }
+              if (!sd || !scanSource || ic->ic_state <= IEEE80211_S_INIT)
+                  return kIOReturnNotReady;
+              // An interrupted enumeration must not block the next scan or retain its
+              // cursor into a cache that may have changed.
+              fNextNodeToSend = nullptr;
+              fScanResultWrapping = false;
+              legacyScanPending = true;
+              instance->setProperty("mw8897.wcl.legacyScan", "cache-queued");
+              if (sd->scan_type != APPLE80211_SCAN_TYPE_FAST && sd->scan_type != APPLE80211_SCAN_TYPE_PASSIVE)
+                  ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+              scanSource->setTimeoutMS(100);
+              scanSource->enable();
+              return kIOReturnSuccess;
+          #else
+              if (fScanResultWrapping)
+                  return 22;
+              if (ic->ic_state <= IEEE80211_S_INIT)
+                  return 22;
+              if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST''')
+          edit(sky, '''    return kIOReturnSuccess;
+          }
+
+          extern OSDictionary *convertScanToDictionary''', '''    return kIOReturnSuccess;
+          #endif
+          }
+
+          extern OSDictionary *convertScanToDictionary''')
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/wcl-fix.patch"
+          git -c user.name="Surface Wi-Fi test builder" -c user.email="builder@users.noreply.github.com" add kext
+          git -c user.name="Surface Wi-Fi test builder" -c user.email="builder@users.noreply.github.com" commit -m "Experimental WCL scan completion and stale target recovery"
+      - name: Build x86_64 Sequoia kext and fix 24.6.0 dependencies
+        shell: bash
+        working-directory: airport
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/build-start"
+          AM_TARGET=AirportMarvell-Sequoia bash scripts/build.sh "$GITHUB_WORKSPACE/itlwm-v2"
+          ARCHIVE="$(find release -type f -name '*Sequoia*.zip' -newer "$RUNNER_TEMP/build-start" -print -quit)"
+          test -n "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/native-unpacked" "$GITHUB_WORKSPACE/wcl-output"
+          ditto -x -k "$ARCHIVE" "$RUNNER_TEMP/native-unpacked"
+          KEXT="$(find "$RUNNER_TEMP/native-unpacked" -type d -name AirportMarvell.kext -print -quit)"
+          test -n "$KEXT"
+          ditto "$KEXT" "$GITHUB_WORKSPACE/wcl-output/AirportMarvell-Sequoia.kext"
+          cd "$GITHUB_WORKSPACE/wcl-output"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          p = Path("AirportMarvell-Sequoia.kext/Contents/Info.plist")
+          with p.open("rb") as f:
+              info = plistlib.load(f)
+          assert info["CFBundleIdentifier"] == "com.xiufeng-dev.AirportMarvell"
+          info["OSBundleLibraries"]["com.apple.driver.AppleACPIPlatform"] = "6.1"
+          info["OSBundleLibraries"]["com.apple.kpi.unsupported"] = "24.6.0"
+          with p.open("wb") as f:
+              plistlib.dump(info, f)
+          PY
+          plutil -lint AirportMarvell-Sequoia.kext/Contents/Info.plist
+          BIN=AirportMarvell-Sequoia.kext/Contents/MacOS/AirportMarvell
+          xcrun lipo "$BIN" -verify_arch x86_64
+          grep -aqF 'mw8897.wcl.scanRequest' "$BIN"
+          grep -aqF 'mw8897.wcl.scanCompletion' "$BIN"
+          grep -aqF 'mw8897.wcl.eventHandler' "$BIN"
+          grep -aqF 'mw8897.wcl.joinEntry' "$BIN"
+          grep -aqF 'mw8897.wcl.macRadioReady' "$BIN"
+          grep -aqF 'mw8897.wcl.assocEvent' "$BIN"
+          grep -aqF 'mw8897.wcl.macApplyStage' "$BIN"
+          grep -aqF 'mw8897.wcl.macFirmwareStatus' "$BIN"
+          grep -aqF 'mw8897.wcl.fullMacJoin' "$BIN"
+          grep -aqF 'mw8897.wcl.portVerified' "$BIN"
+          grep -aqF 'mw8897.wcl.msg4Sent' "$BIN"
+          grep -aqF 'mw8897.wcl.msg3GtkIndex' "$BIN"
+          grep -aqF 'mw8897.wcl.profileGeneration' "$BIN"
+          grep -aqF 'mw8897.wcl.assocChannel' "$BIN"
+          grep -aqF 'mw8897.scan.seen5' "$BIN"
+          grep -aqF 'mw8897.wcl.joinTargetNode' "$BIN"
+          grep -aqF 'mw8897.wcl.scanGeneration' "$BIN"
+          grep -aqF 'mw8897.wcl.scanPosts' "$BIN"
+          grep -aqF 'mw8897.wcl.legacyScan' "$BIN"
+          grep -aqF 'mw8897.wcl.staleScanTarget' "$BIN"
+          cp "$GITHUB_WORKSPACE/wcl-fix.patch" .
+          ditto -c -k --keepParent AirportMarvell-Sequoia.kext AirportMarvell-Sequoia-WCL-Test-v8.zip
+          shasum -a 256 AirportMarvell-Sequoia-WCL-Test-v8.zip > SHA256SUMS
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirportMarvell-Sequoia-WCL-Test-v8
+          path: |
+            wcl-output/AirportMarvell-Sequoia-WCL-Test-v8.zip
+            wcl-output/wcl-fix.patch
+            wcl-output/SHA256SUMS
+          if-no-files-found: error
